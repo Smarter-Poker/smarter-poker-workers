@@ -18,6 +18,18 @@
  * - TRIVIA_TOURNAMENTS_ENABLED is not exactly 'true' -> 503, nothing is read.
  *   Horses join only when TRIVIA_TOURNAMENT_HORSES_ENABLED is also 'true'.
  *
+ * Bounded waits (2026-11-30, incident 3371896d). OpenClaw gives this route 90
+ * s. On 2026-11-30 it overran twice while trivia DDL stalled the database
+ * (04:20-04:21 UTC) and returned 500 for a three-minute PostgREST PGRST002
+ * storm (09:25-09:26 UTC). The client already aborts one request after 20 s,
+ * but acquire + a 45 s tick loop + a final tick + release could still add up
+ * past 90 s. Now every call runs inside one invocation deadline
+ * (NIGHTLY_HARD_DEADLINE_MS) with a reserve kept for the release, each call is
+ * raced against its own timer and aborted, and only a PostgREST 503 that
+ * proves the request never executed (PGRST001/002/003) is retried, with
+ * backoff, inside that deadline. A tick that times out or fails any other way
+ * may have run; it is reported as a failure and never replayed.
+ *
  * Auth: /cron/* middleware chain (IP allowlist + CRON secret).
  */
 import type { Context } from 'hono';
@@ -33,10 +45,51 @@ export const NIGHTLY_BUDGET_MS = 45_000;
 export const NIGHTLY_MAX_STEPS = 400;
 export const NIGHTLY_MIN_POLL_MS = 250;
 export const NIGHTLY_MAX_POLL_MS = 300_000;
+/** The whole invocation ends inside this, well under OpenClaw's 90 s timeout. */
+export const NIGHTLY_HARD_DEADLINE_MS = 75_000;
+/** Acquire (and its pre-execution retries) must finish inside this. */
+export const NIGHTLY_ACQUIRE_DEADLINE_MS = 20_000;
+/** One database call never waits longer than this. */
+export const NIGHTLY_CALL_TIMEOUT_MS = 20_000;
+/** Time kept back from the tick loop so the lease release always gets a turn. */
+export const NIGHTLY_RELEASE_RESERVE_MS = 10_000;
+/** A tick is not started with less than this left before the reserve. */
+export const NIGHTLY_MIN_TICK_WINDOW_MS = 2_000;
+export const NIGHTLY_RETRY_BACKOFF_MS = [250, 500, 1_000, 2_000, 4_000] as const;
+/** PostgREST codes that answer before the request reaches the database. */
+export const PRE_EXECUTION_UNAVAILABLE_CODES = new Set(['PGRST001', 'PGRST002', 'PGRST003']);
 
 type Env = Record<string, string | undefined>;
-type RpcResult = { data: unknown; error: { message: string } | null };
-export type NightlyRpc = (fn: string, args: Record<string, unknown>) => PromiseLike<RpcResult>;
+type RpcError = { message: string; code?: string | null };
+type RpcResult = { data: unknown; error: RpcError | null; status?: number };
+export type NightlyRpc = (
+  fn: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+) => PromiseLike<RpcResult>;
+export type CallTimer = (ms: number, signal: AbortSignal) => Promise<void>;
+
+/** True only for an error that proves the request never executed. */
+export function isPreExecutionUnavailable(result: RpcResult): boolean {
+  const code = result.error?.code ?? '';
+  return PRE_EXECUTION_UNAVAILABLE_CODES.has(code)
+    && (result.status === undefined || result.status === 503);
+}
+
+function realCallTimer(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  });
+}
+
+const TIMED_OUT: unique symbol = Symbol('timed_out');
+
+type BoundedCall =
+  | { kind: 'result'; result: RpcResult; attempts: number }
+  | { kind: 'timeout'; attempts: number }
+  | { kind: 'thrown'; message: string; attempts: number };
 
 export function tournamentsReleased(env: Env = process.env): boolean {
   return env.TRIVIA_TOURNAMENTS_ENABLED === 'true';
@@ -66,6 +119,45 @@ export interface OwnerDeps {
   sleep: (ms: number) => Promise<void>;
   holderId: string;
   budgetMs?: number;
+  hardDeadlineMs?: number;
+  callTimer?: CallTimer;
+}
+
+/**
+ * One call, bounded by `deadlineAt`. Each attempt races the RPC against its own
+ * timer and aborts the request when the timer wins. Only a pre-execution 503
+ * is attempted again, after backoff, and only while time remains.
+ */
+async function boundedCall(
+  deps: OwnerDeps,
+  fn: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<BoundedCall> {
+  const timer = deps.callTimer ?? realCallTimer;
+  let attempts = 0;
+  for (;;) {
+    const remaining = deadlineAt - deps.now();
+    if (remaining <= 0) return { kind: 'timeout', attempts };
+    attempts += 1;
+    const controller = new AbortController();
+    let outcome: RpcResult | typeof TIMED_OUT;
+    try {
+      outcome = await Promise.race([
+        Promise.resolve(deps.rpc(fn, args, controller.signal)),
+        timer(Math.min(NIGHTLY_CALL_TIMEOUT_MS, remaining), controller.signal).then(() => TIMED_OUT),
+      ]) as RpcResult | typeof TIMED_OUT;
+    } catch (err) {
+      controller.abort();
+      return { kind: 'thrown', message: err instanceof Error ? err.message : String(err), attempts };
+    }
+    controller.abort();
+    if (outcome === TIMED_OUT) return { kind: 'timeout', attempts };
+    if (!isPreExecutionUnavailable(outcome)) return { kind: 'result', result: outcome, attempts };
+    const backoff = NIGHTLY_RETRY_BACKOFF_MS[Math.min(attempts - 1, NIGHTLY_RETRY_BACKOFF_MS.length - 1)] ?? 4_000;
+    if (deadlineAt - deps.now() <= backoff) return { kind: 'result', result: outcome, attempts };
+    await deps.sleep(backoff);
+  }
 }
 
 export interface OwnerOutcome {
@@ -86,13 +178,22 @@ function parseFencingToken(value: unknown): number | null {
 export async function runNightlyTournamentOwner(deps: OwnerDeps): Promise<OwnerOutcome> {
   const started = deps.now();
   const budget = deps.budgetMs ?? NIGHTLY_BUDGET_MS;
-  const acquired = await deps.rpc(NIGHTLY_ACQUIRE_RPC, {
+  const hardDeadlineAt = started + (deps.hardDeadlineMs ?? NIGHTLY_HARD_DEADLINE_MS);
+  const acquireDeadlineAt = Math.min(started + NIGHTLY_ACQUIRE_DEADLINE_MS, hardDeadlineAt - NIGHTLY_RELEASE_RESERVE_MS);
+  const acquireCall = await boundedCall(deps, NIGHTLY_ACQUIRE_RPC, {
     p_holder_id: deps.holderId,
     p_lease_seconds: NIGHTLY_LEASE_SECONDS,
-  });
-  if (acquired.error) {
-    return { status: 500, body: { ok: false, error: 'lease_unavailable', detail: acquired.error.message } };
+  }, acquireDeadlineAt);
+  if (acquireCall.kind !== 'result' || acquireCall.result.error) {
+    const detail = acquireCall.kind === 'timeout'
+      ? `acquire did not answer within ${NIGHTLY_ACQUIRE_DEADLINE_MS}ms`
+      : acquireCall.kind === 'thrown' ? acquireCall.message : acquireCall.result.error?.message;
+    return {
+      status: 500,
+      body: { ok: false, error: 'lease_unavailable', detail, attempts: acquireCall.attempts, ms: deps.now() - started },
+    };
   }
+  const acquired = acquireCall.result;
   const lease = acquired.data as { owner?: unknown; run_id?: unknown; fencing_token?: unknown } | null;
   if (!lease || (lease.owner !== true && lease.owner !== false) || !isUuid(lease.run_id)) {
     return { status: 500, body: { ok: false, error: 'invalid_lease_response' } };
@@ -112,13 +213,28 @@ export async function runNightlyTournamentOwner(deps: OwnerDeps): Promise<OwnerO
   let fenced = false;
   try {
     for (;;) {
-      const tick = await deps.rpc(NIGHTLY_TICK_RPC, {
+      const tickDeadlineAt = hardDeadlineAt - NIGHTLY_RELEASE_RESERVE_MS;
+      // Not enough time to finish a tick: stop here rather than start one we
+      // would have to abandon. This is the ordinary end of a budget, not an error.
+      if (tickDeadlineAt - deps.now() < NIGHTLY_MIN_TICK_WINDOW_MS) break;
+      const tickCall = await boundedCall(deps, NIGHTLY_TICK_RPC, {
         p_run_id: lease.run_id,
         p_fencing_token: fencingToken,
         p_horses_enabled: tournamentHorsesReleased(deps.env),
         p_max_steps: NIGHTLY_MAX_STEPS,
-      });
+      }, tickDeadlineAt);
       ticks += 1;
+      if (tickCall.kind === 'timeout') {
+        // The tick may still be running in the database. Its outcome is
+        // unknown, so it is reported and never sent again.
+        tickError = 'tick_timeout_outcome_unknown';
+        break;
+      }
+      if (tickCall.kind === 'thrown') {
+        tickError = tickCall.message;
+        break;
+      }
+      const tick = tickCall.result;
       if (tick.error) {
         fenced = /stale_fencing_token/.test(tick.error.message);
         tickError = fenced ? null : tick.error.message;
@@ -136,10 +252,13 @@ export async function runNightlyTournamentOwner(deps: OwnerDeps): Promise<OwnerO
   } finally {
     if (!fenced) {
       try {
-        const released = await deps.rpc(NIGHTLY_RELEASE_RPC, {
+        const releaseCall = await boundedCall(deps, NIGHTLY_RELEASE_RPC, {
           p_run_id: lease.run_id,
           p_fencing_token: fencingToken,
-        });
+        }, Math.max(hardDeadlineAt, deps.now() + NIGHTLY_MIN_TICK_WINDOW_MS));
+        if (releaseCall.kind === 'timeout') throw new Error('release_timeout');
+        if (releaseCall.kind === 'thrown') throw new Error(releaseCall.message);
+        const released = releaseCall.result;
         if (released.error) {
           releaseError = released.error.message;
         } else if ((released.data as { released?: unknown } | null)?.released !== true) {
@@ -184,7 +303,10 @@ export async function triviaNightlyTournament(c: Context) {
   try {
     const supabase = getSupabase();
     const outcome = await runNightlyTournamentOwner({
-      rpc: (fn, args) => supabase.rpc(fn, args),
+      rpc: (fn, args, signal) => {
+        const call = supabase.rpc(fn, args);
+        return signal ? call.abortSignal(signal) : call;
+      },
       env: process.env,
       now: Date.now,
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
