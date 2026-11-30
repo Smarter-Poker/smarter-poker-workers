@@ -36,7 +36,6 @@ import { dailyChallenges } from './routes/daily-challenges.js';
 import { pokernewsVideos } from './routes/pokernews-videos.js';
 import { triviaPvpCleanup } from './routes/trivia-pvp-cleanup.js';
 import { triviaDailyGenerator } from './routes/trivia-daily-generator.js';
-import { generateTriviaQuestions } from './routes/generate-trivia-questions.js';
 import { triviaPoolMonitor } from './routes/trivia-pool-monitor.js';
 import { triviaQualityAudit } from './routes/trivia-quality-audit.js';
 import {
@@ -246,8 +245,6 @@ app.get('/cron/trivia-pvp-cleanup', triviaPvpCleanup);
 app.post('/cron/trivia-pvp-cleanup', triviaPvpCleanup);
 app.get('/cron/trivia-daily-generator', triviaDailyGenerator);
 app.post('/cron/trivia-daily-generator', triviaDailyGenerator);
-app.get('/cron/generate-trivia-questions', generateTriviaQuestions);
-app.post('/cron/generate-trivia-questions', generateTriviaQuestions);
 app.get('/cron/trivia-pool-monitor', triviaPoolMonitor);
 app.post('/cron/trivia-pool-monitor', triviaPoolMonitor);
 app.get('/cron/trivia-quality-audit', triviaQualityAudit);
