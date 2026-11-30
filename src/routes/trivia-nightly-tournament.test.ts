@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  NIGHTLY_ACQUIRE_DEADLINE_MS,
   NIGHTLY_ACQUIRE_RPC,
+  NIGHTLY_HARD_DEADLINE_MS,
+  isPreExecutionUnavailable,
   NIGHTLY_MIN_POLL_MS,
   NIGHTLY_RELEASE_RPC,
   NIGHTLY_TICK_RPC,
@@ -154,5 +157,145 @@ describe('runNightlyTournamentOwner', () => {
     const h = harness({ [NIGHTLY_ACQUIRE_RPC]: [OWNER], [NIGHTLY_TICK_RPC]: [{ data: { healthy: true, next_poll_ms: 60000 } }] });
     await runNightlyTournamentOwner({ ...h.deps, env: { TRIVIA_TOURNAMENTS_ENABLED: 'true' } });
     expect(h.calls.find((c) => c.fn === NIGHTLY_TICK_RPC)?.args.p_horses_enabled).toBe(false);
+  });
+});
+
+describe('bounded database waits (incident 3371896d, 2026-11-30)', () => {
+  const HUNG = Symbol('hung');
+  type Step = { data?: unknown; error?: { message: string; code?: string } | null; status?: number; advanceMs?: number } | typeof HUNG | Error;
+
+  function boundedHarness(script: Record<string, Step[]>) {
+    const calls: Array<{ fn: string; signal?: AbortSignal }> = [];
+    let clock = 0;
+    const rpc: NightlyRpc = (fn, _args, signal) => {
+      calls.push({ fn, signal });
+      const next = script[fn]?.shift()
+        ?? (fn === NIGHTLY_RELEASE_RPC ? { data: { released: true } } : { data: { success: true } });
+      if (next === HUNG) return new Promise(() => {});
+      if (next instanceof Error) return Promise.reject(next);
+      clock += next.advanceMs ?? 0;
+      return Promise.resolve({ data: next.data ?? null, error: next.error ?? null, status: next.status });
+    };
+    return {
+      calls,
+      count: (fn: string) => calls.filter((c) => c.fn === fn).length,
+      deps: {
+        rpc,
+        env: { TRIVIA_TOURNAMENTS_ENABLED: 'true', TRIVIA_TOURNAMENT_HORSES_ENABLED: 'true' },
+        now: () => clock,
+        sleep: async (ms: number) => { clock += ms; },
+        // The race timer fires only when the RPC never answers; it then
+        // advances the fake clock by the full wait it was given.
+        callTimer: (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+          setImmediate(() => {
+            if (signal.aborted) return;
+            clock += ms;
+            resolve();
+          });
+        }),
+        holderId: 'workers:test:1:abc',
+      },
+    };
+  }
+
+  const PGRST002 = { error: { message: 'Could not query the database for the schema cache', code: 'PGRST002' }, status: 503 };
+
+  it('a hung tick ends the request before the budget, aborts the request and is never sent again', async () => {
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: [OWNER], [NIGHTLY_TICK_RPC]: [HUNG] });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(out.body.errors).toEqual([{ step: 'tick', error: 'tick_timeout_outcome_unknown' }]);
+    expect(h.count(NIGHTLY_TICK_RPC)).toBe(1);
+    expect(h.calls.find((c) => c.fn === NIGHTLY_TICK_RPC)?.signal?.aborted).toBe(true);
+    expect(h.calls.at(-1)?.fn).toBe(NIGHTLY_RELEASE_RPC);
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(NIGHTLY_HARD_DEADLINE_MS);
+  });
+
+  it('a hung acquire ends inside its own deadline and never ticks', async () => {
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: [HUNG] });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(out.body.error).toBe('lease_unavailable');
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(NIGHTLY_ACQUIRE_DEADLINE_MS);
+    expect(h.calls.map((c) => c.fn)).toEqual([NIGHTLY_ACQUIRE_RPC]);
+  });
+
+  it('a hung release still finishes inside the hard deadline and is reported', async () => {
+    const h = boundedHarness({
+      [NIGHTLY_ACQUIRE_RPC]: [OWNER],
+      [NIGHTLY_TICK_RPC]: [{ data: { healthy: true, next_poll_ms: 60_000 } }],
+      [NIGHTLY_RELEASE_RPC]: [HUNG],
+    });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(out.body.errors).toEqual([{ step: 'release', error: 'release_timeout' }]);
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(NIGHTLY_HARD_DEADLINE_MS);
+  });
+
+  it('slow ticks never push the invocation past the hard deadline, and the release keeps its turn', async () => {
+    const slow = Array.from({ length: 50 }, () => ({ data: { healthy: true, next_poll_ms: 1_000 }, advanceMs: 15_000 }));
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: [{ ...OWNER, advanceMs: 15_000 }], [NIGHTLY_TICK_RPC]: slow });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(200);
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(NIGHTLY_HARD_DEADLINE_MS);
+    expect(NIGHTLY_HARD_DEADLINE_MS).toBeLessThan(90_000);
+    expect(h.calls.at(-1)?.fn).toBe(NIGHTLY_RELEASE_RPC);
+  });
+
+  it('retries a pre-execution PGRST002 503 on acquire and then runs normally', async () => {
+    const h = boundedHarness({
+      [NIGHTLY_ACQUIRE_RPC]: [PGRST002, PGRST002, OWNER],
+      [NIGHTLY_TICK_RPC]: [{ data: { healthy: true, next_poll_ms: 60_000 } }],
+    });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(200);
+    expect(h.count(NIGHTLY_ACQUIRE_RPC)).toBe(3);
+  });
+
+  it('retries PGRST002 only within the deadline, then reports it', async () => {
+    const storm = Array.from({ length: 1_000 }, () => PGRST002);
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: storm });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(out.body.error).toBe('lease_unavailable');
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(NIGHTLY_ACQUIRE_DEADLINE_MS);
+    expect(h.count(NIGHTLY_ACQUIRE_RPC)).toBeGreaterThan(1);
+    expect(h.count(NIGHTLY_ACQUIRE_RPC)).toBeLessThan(20);
+  });
+
+  it('retries a pre-execution PGRST002 on a tick (it never ran)', async () => {
+    const h = boundedHarness({
+      [NIGHTLY_ACQUIRE_RPC]: [OWNER],
+      [NIGHTLY_TICK_RPC]: [PGRST002, { data: { healthy: true, next_poll_ms: 60_000 } }],
+    });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(200);
+    expect(h.count(NIGHTLY_TICK_RPC)).toBe(2);
+  });
+
+  it.each([
+    ['a statement timeout', { error: { message: 'canceling statement due to statement timeout', code: '57014' }, status: 500 }],
+    ['a plain 503 with no pre-execution code', { error: { message: 'upstream unavailable' }, status: 503 }],
+    ['PGRST002 with a non-503 status', { error: { message: 'schema cache', code: 'PGRST002' }, status: 500 }],
+  ] as const)('never replays a tick after %s', async (_label, failure) => {
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: [OWNER], [NIGHTLY_TICK_RPC]: [failure] });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(h.count(NIGHTLY_TICK_RPC)).toBe(1);
+  });
+
+  it('never replays a tick whose request threw', async () => {
+    const h = boundedHarness({ [NIGHTLY_ACQUIRE_RPC]: [OWNER], [NIGHTLY_TICK_RPC]: [new Error('socket hang up')] });
+    const out = await runNightlyTournamentOwner(h.deps);
+    expect(out.status).toBe(500);
+    expect(out.body.errors).toEqual([{ step: 'tick', error: 'socket hang up' }]);
+    expect(h.count(NIGHTLY_TICK_RPC)).toBe(1);
+  });
+
+  it('classifies only PGRST001/002/003 at 503 as pre-execution', () => {
+    expect(isPreExecutionUnavailable({ data: null, error: { message: 'x', code: 'PGRST001' }, status: 503 })).toBe(true);
+    expect(isPreExecutionUnavailable({ data: null, error: { message: 'x', code: 'PGRST003' } })).toBe(true);
+    expect(isPreExecutionUnavailable({ data: null, error: { message: 'x', code: 'PGRST116' }, status: 503 })).toBe(false);
+    expect(isPreExecutionUnavailable({ data: null, error: null, status: 503 })).toBe(false);
   });
 });
