@@ -1,11 +1,13 @@
 import type { Context } from 'hono';
 import { tournamentReminderWorker } from '../lib/tournamentReminderWorker.js';
+import { auditCriticalEnvHygiene } from '../lib/envHygiene.js';
 
 const START_TIME = Date.now();
 
 export async function health(c: Context) {
   return c.json({
     status: 'ok',
+    envHygiene: auditCriticalEnvHygiene(),
     tournamentReminders: tournamentReminderWorker.snapshot(),
     service: 'smarter-poker-workers',
     version: process.env.GIT_SHA ?? 'dev',

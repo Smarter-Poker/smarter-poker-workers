@@ -355,4 +355,21 @@ describe('trivia quality audit request budget', () => {
     expect(records()).toHaveLength(result.attempted);
     expect(new Set(records().map((r) => r.args.p_question_id)).size).toBe(result.attempted);
   });
+
+  it('aborts fast on invalid API key errors instead of hammering xAI for all 200 items', async () => {
+    const opts = ['A', 'B', 'C', 'D'];
+    fake.claim = batch(Array.from({ length: 50 }, (_, i) => item(i + 1, `Auth ${i + 1}?`, opts, 0)));
+    fake.grok = async () => {
+      throw new Error('400 "Incorrect API key provided. You can obtain an API key from https://console.x.ai."');
+    };
+
+    const { status, body } = await callHandler();
+
+    expect(status).toBe(502);
+    expect(body.success).toBe(false);
+    // At most the initial CONCURRENCY (5) in-flight lanes should ever fire before aborting.
+    expect(body.attempted).toBeLessThanOrEqual(5);
+    expect(body.not_attempted).toBe(50 - Number(body.attempted));
+    expect(records()).toHaveLength(0);
+  });
 });
