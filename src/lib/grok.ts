@@ -19,6 +19,13 @@ export function getGrokApiKey(env: Record<string, string | undefined> = process.
   return apiKey;
 }
 
+export function getOptionalGrokApiKey(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  if (!env.XAI_API_KEY) return undefined;
+  return getGrokApiKey(env);
+}
+
 export function getGrokClient(): OpenAI {
   if (cached) return cached;
   const apiKey = getGrokApiKey();

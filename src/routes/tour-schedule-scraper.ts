@@ -348,7 +348,7 @@ export async function tourScheduleScraperHandler(c: Context): Promise<Response> 
                 let html = '';
                 const method = String(cfg['method'] ?? '');
                 if (method === 'html_extract' || method === 'scrapling') {
-                  const result = await fetchAndExtract(url, tourCode, sourceName, { xaiApiKey: process.env.XAI_API_KEY, minExpected: 5 });
+                  const result = await fetchAndExtract(url, tourCode, sourceName, { minExpected: 5 });
                   extractedEvents = result.events;
                   try { html = await fetchHtml(url); } catch { html = ''; }
                 } else {
