@@ -25,7 +25,7 @@
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
-import { getGrokClient } from '../lib/grok.js';
+import { getGrokClient, getOptionalGrokApiKey } from '../lib/grok.js';
 import { validateBatch, type TriviaQuestion } from '../lib/triviaValidator.js';
 
 // ─── Configuration ─────────────────────────────────────────────────────────
@@ -408,7 +408,7 @@ async function checkForDuplicates(newQuestion: string, category: string): Promis
 // Phase 54 #2 — embedding-similarity dedup. Catches paraphrased duplicates
 // the keyword-overlap path misses (e.g. "first WSOP" vs "inaugural WSOP").
 async function checkEmbeddingDuplicate(newQuestion: string, category: string): Promise<boolean> {
-  const apiKey = process.env.XAI_API_KEY;
+  const apiKey = getOptionalGrokApiKey();
   if (!apiKey) return false;
   let vec: number[] | null = null;
   try {

@@ -14,6 +14,8 @@ const MAX_LLM_CHARS = 12_000;
 const LLM_MODEL = 'grok-3-mini';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
+import { getOptionalGrokApiKey } from './grok.js';
+
 export interface HtmlEvent {
   event_number: number | null;
   date?: string | null;
@@ -278,7 +280,7 @@ async function extractWithLLM(text: string, tourCode: string, sourceName: string
 // ─── Main entry points ────────────────────────────────────────────────────────
 export async function extractScheduleFromHtml(html: string, tourCode: string, sourceName = '', options: { xaiApiKey?: string; minExpected?: number } = {}): Promise<HtmlExtractResult> {
   const { xaiApiKey, minExpected = 5 } = options;
-  const apiKey = xaiApiKey ?? process.env.XAI_API_KEY;
+  const apiKey = xaiApiKey ?? getOptionalGrokApiKey();
 
   if (!html || html.length < 200) return { events: [], source: sourceName, llm_used: false, error: 'Empty HTML' };
 

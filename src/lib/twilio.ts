@@ -8,26 +8,62 @@
  * doesn't belong in a workers repo.
  */
 import twilio from 'twilio';
+import { inspectEnvValueHygiene } from './envHygiene.js';
 
 type TwilioClient = ReturnType<typeof twilio>;
 
 let cached: TwilioClient | null = null;
 
-function getClient(): TwilioClient | null {
-  if (cached) return cached;
-  const sid = process.env.TWILIO_ACCOUNT_SID;
-  const token = process.env.TWILIO_AUTH_TOKEN;
-  if (!sid || !token) return null;
-  cached = twilio(sid, token);
-  return cached;
+export interface TwilioConfig {
+  accountSid: string;
+  authToken: string;
+  phoneNumber: string;
 }
 
-export function isTwilioConfigured(): boolean {
-  return Boolean(
-    process.env.TWILIO_ACCOUNT_SID &&
-      process.env.TWILIO_AUTH_TOKEN &&
-      process.env.TWILIO_PHONE_NUMBER,
-  );
+export function getTwilioConfig(
+  env: Record<string, string | undefined> = process.env,
+): { config: TwilioConfig | null; reason?: string } {
+  const sid = env.TWILIO_ACCOUNT_SID;
+  const token = env.TWILIO_AUTH_TOKEN;
+  const from = env.TWILIO_PHONE_NUMBER;
+  if (!sid || !token || !from) {
+    return { config: null, reason: 'Twilio not configured' };
+  }
+  const malformed: string[] = [];
+  for (const [name, value] of [
+    ['TWILIO_ACCOUNT_SID', sid],
+    ['TWILIO_AUTH_TOKEN', token],
+    ['TWILIO_PHONE_NUMBER', from],
+  ] as const) {
+    const issues = inspectEnvValueHygiene(value);
+    if (issues.length > 0) malformed.push(`${name}:${issues.join('+')}`);
+  }
+  if (malformed.length > 0) {
+    return { config: null, reason: `Twilio config malformed (${malformed.join(', ')})` };
+  }
+  return { config: { accountSid: sid, authToken: token, phoneNumber: from } };
+}
+
+function getClient(): { client: TwilioClient | null; from: string | null; reason?: string } {
+  const { config, reason } = getTwilioConfig();
+  if (!config) {
+    cached = null;
+    return { client: null, from: null, reason };
+  }
+  if (!cached) {
+    cached = twilio(config.accountSid, config.authToken);
+  }
+  return { client: cached, from: config.phoneNumber };
+}
+
+export function resetTwilioClientForTest(): void {
+  cached = null;
+}
+
+export function isTwilioConfigured(
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  return getTwilioConfig(env).config !== null;
 }
 
 /** Minimal E.164 normalizer. Keeps leading + if present, strips everything else. */
@@ -52,18 +88,16 @@ export interface SmsResult {
 }
 
 export async function sendSMS(to: string, body: string): Promise<SmsResult> {
-  const client = getClient();
-  if (!client) {
+  const { client, from, reason } = getClient();
+  if (!client || !from) {
     console.debug('[SMS MOCK]', to, body);
-    return { success: false, reason: 'Twilio not configured' };
+    return { success: false, reason: reason ?? 'Twilio not configured' };
   }
 
   const formatted = formatPhoneNumber(to);
   if (!formatted) return { success: false, reason: 'Invalid phone number' };
 
   try {
-    const from = process.env.TWILIO_PHONE_NUMBER;
-    if (!from) return { success: false, reason: 'TWILIO_PHONE_NUMBER not set' };
     const message = await client.messages.create({ body, from, to: formatted });
     return { success: true, messageId: message.sid, status: message.status };
   } catch (err) {

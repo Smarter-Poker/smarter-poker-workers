@@ -30,7 +30,7 @@
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
-import { getGrokApiKey } from '../lib/grok.js';
+import { getGrokApiKey, getOptionalGrokApiKey } from '../lib/grok.js';
 
 const EMBED_BATCH_SIZE = 100;
 const THEME_BATCH_SIZE = 50;
@@ -175,7 +175,13 @@ const CATEGORY_THEME_FALLBACK: Record<string, string> = {
 };
 
 async function classifyThemeViaGrok(question: string, category: string): Promise<string> {
-  const apiKey = process.env.XAI_API_KEY;
+  let apiKey: string | undefined;
+  try {
+    apiKey = getOptionalGrokApiKey();
+  } catch (err) {
+    console.warn('[trivia-theme-backfill]', err instanceof Error ? err.message : String(err));
+    return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+  }
   if (!apiKey) return CATEGORY_THEME_FALLBACK[category] ?? 'general';
 
   try {
