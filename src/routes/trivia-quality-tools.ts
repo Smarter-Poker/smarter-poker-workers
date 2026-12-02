@@ -70,6 +70,8 @@ export async function triviaEmbedBackfill(c: Context) {
   const questions = (rows ?? []) as Array<{ id: string; question: string; category: string }>;
   let embedded = 0;
   let failed = 0;
+  let authFailed = false;
+  let modelUnavailable = false;
   const errors: string[] = [];
 
   for (const row of questions) {
@@ -90,6 +92,14 @@ export async function triviaEmbedBackfill(c: Context) {
       if (!res.ok) {
         failed++;
         errors.push(`${row.id}: HTTP ${res.status}`);
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          authFailed = true;
+          break;
+        }
+        if (res.status === 404) {
+          modelUnavailable = true;
+          break;
+        }
         continue;
       }
 
@@ -129,7 +139,6 @@ export async function triviaEmbedBackfill(c: Context) {
     .select('*', { count: 'exact', head: true })
     .is('embedding', null);
 
-  const allFailed = questions.length > 0 && embedded === 0 && failed === questions.length;
   return c.json(
     {
       ok: failed === 0,
@@ -138,10 +147,12 @@ export async function triviaEmbedBackfill(c: Context) {
       scanned: questions.length,
       embedded,
       failed,
+      auth_failed: authFailed,
+      model_unavailable: modelUnavailable,
       remaining_unembedded: remaining ?? 0,
       errors: errors.slice(0, 10),
     },
-    allFailed ? 502 : 200,
+    authFailed ? 502 : 200,
   );
 }
 
