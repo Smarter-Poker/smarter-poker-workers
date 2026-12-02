@@ -308,6 +308,12 @@ export interface AuditDeps {
   budgetMs?: number;
 }
 
+export function isFatalAuthApiError(message: string): boolean {
+  return /(?:incorrect|invalid)\s+api\s+key|\b(?:401|403)\b|unauthorized|forbidden|authentication\s+failed/i.test(
+    message,
+  );
+}
+
 export async function runTriviaQualityAudit(deps: AuditDeps): Promise<AuditResult> {
   const now = deps.now ?? Date.now;
   const started = now();
@@ -376,6 +382,8 @@ export async function runTriviaQualityAudit(deps: AuditDeps): Promise<AuditResul
   result.resumed = batch.resumed === true;
   result.claimed = items.length;
 
+  let fatalAuthAbort = false;
+
   const reviewOne = async (item: ClaimedItem) => {
     // Only the question text and the options are read from the item. The
     // claim does not return the key; this never asks for it either.
@@ -388,6 +396,9 @@ export async function runTriviaQualityAudit(deps: AuditDeps): Promise<AuditResul
     if (cold.apiError) {
       result.api_errors += 1;
       result.first_api_error ??= cold.apiError;
+      if (isFatalAuthApiError(cold.apiError)) {
+        fatalAuthAbort = true;
+      }
       return;
     }
 
@@ -448,6 +459,9 @@ export async function runTriviaQualityAudit(deps: AuditDeps): Promise<AuditResul
   let next = 0;
   const lane = async () => {
     while (next < items.length) {
+      if (fatalAuthAbort) {
+        return;
+      }
       if (now() > deadline - START_MARGIN_MS) {
         result.budget_exhausted = true;
         return;

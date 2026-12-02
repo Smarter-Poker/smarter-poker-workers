@@ -5,16 +5,30 @@
  * Usage: const grok = getGrokClient(); await grok.chat.completions.create({...});
  */
 import OpenAI from 'openai';
+import { inspectEnvValueHygiene } from './envHygiene.js';
 
 let cached: OpenAI | null = null;
 
+export function getGrokApiKey(env: Record<string, string | undefined> = process.env): string {
+  const apiKey = env.XAI_API_KEY;
+  if (!apiKey) throw new Error('[grok] XAI_API_KEY not set');
+  const issues = inspectEnvValueHygiene(apiKey);
+  if (issues.length > 0) {
+    throw new Error(`[grok] XAI_API_KEY is malformed (${issues.join(',')})`);
+  }
+  return apiKey;
+}
+
 export function getGrokClient(): OpenAI {
   if (cached) return cached;
-  const apiKey = process.env.XAI_API_KEY;
-  if (!apiKey) throw new Error('[grok] XAI_API_KEY not set');
+  const apiKey = getGrokApiKey();
   cached = new OpenAI({
     apiKey,
     baseURL: 'https://api.x.ai/v1',
   });
   return cached;
+}
+
+export function resetGrokClientForTest(): void {
+  cached = null;
 }

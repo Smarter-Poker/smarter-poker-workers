@@ -30,6 +30,7 @@
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
+import { getGrokApiKey } from '../lib/grok.js';
 
 const EMBED_BATCH_SIZE = 100;
 const THEME_BATCH_SIZE = 50;
@@ -45,9 +46,14 @@ const RETAG_MIN_SHOWN = 10;
  */
 export async function triviaEmbedBackfill(c: Context) {
   const startedAt = new Date().toISOString();
-  const apiKey = process.env.XAI_API_KEY;
-  if (!apiKey) {
-    return c.json({ ok: false, error: 'XAI_API_KEY not configured', started_at: startedAt }, 500);
+  let apiKey: string;
+  try {
+    apiKey = getGrokApiKey();
+  } catch (err) {
+    return c.json(
+      { ok: false, error: err instanceof Error ? err.message : 'XAI_API_KEY not configured', started_at: startedAt },
+      500,
+    );
   }
 
   const sb = getSupabase();
@@ -123,16 +129,20 @@ export async function triviaEmbedBackfill(c: Context) {
     .select('*', { count: 'exact', head: true })
     .is('embedding', null);
 
-  return c.json({
-    ok: failed === 0,
-    started_at: startedAt,
-    completed_at: new Date().toISOString(),
-    scanned: questions.length,
-    embedded,
-    failed,
-    remaining_unembedded: remaining ?? 0,
-    errors: errors.slice(0, 10),
-  });
+  const allFailed = questions.length > 0 && embedded === 0 && failed === questions.length;
+  return c.json(
+    {
+      ok: failed === 0,
+      started_at: startedAt,
+      completed_at: new Date().toISOString(),
+      scanned: questions.length,
+      embedded,
+      failed,
+      remaining_unembedded: remaining ?? 0,
+      errors: errors.slice(0, 10),
+    },
+    allFailed ? 502 : 200,
+  );
 }
 
 // ─── Theme Backfill ───────────────────────────────────────────────────────
