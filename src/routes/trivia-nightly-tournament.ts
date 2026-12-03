@@ -143,8 +143,12 @@ async function boundedCall(
     const controller = new AbortController();
     let outcome: RpcResult | typeof TIMED_OUT;
     try {
+      const rpcPromise = Promise.resolve(deps.rpc(fn, args, controller.signal));
+      // Observe late rejections (e.g., AbortError after the race timer wins) so
+      // an aborted call never raises an unhandledRejection in Node.
+      rpcPromise.catch(() => undefined);
       outcome = await Promise.race([
-        Promise.resolve(deps.rpc(fn, args, controller.signal)),
+        rpcPromise,
         timer(Math.min(NIGHTLY_CALL_TIMEOUT_MS, remaining), controller.signal).then(() => TIMED_OUT),
       ]) as RpcResult | typeof TIMED_OUT;
     } catch (err) {
@@ -246,7 +250,11 @@ export async function runNightlyTournamentOwner(deps: OwnerDeps): Promise<OwnerO
         tickError = 'invalid_next_poll_ms';
         break;
       }
-      if (next >= 60_000 || deps.now() - started + next > budget) break;
+      if (
+        next >= 60_000
+        || deps.now() - started + next > budget
+        || deps.now() + next + NIGHTLY_MIN_TICK_WINDOW_MS > tickDeadlineAt
+      ) break;
       await deps.sleep(next);
     }
   } finally {
