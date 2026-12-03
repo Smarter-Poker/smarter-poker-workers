@@ -22,23 +22,27 @@ describe('worker revision wiring', () => {
       repositoryFile('.github/workflows/release.yml'),
     ]);
 
-    expect(automaticDeploy).toContain('docker build --build-arg GIT_SHA=$SHA');
+    expect(automaticDeploy).toContain('docker build --platform linux/amd64 --build-arg GIT_SHA=$SHA');
     expect(automaticDeploy).toContain('grep -q "\\"version\\":\\"$SHA\\""');
-    expect(manualDeploy).toContain('docker build --build-arg GIT_SHA=$FULL_SHA');
+    expect(manualDeploy).toContain('docker build --memory=1536m --cpus=1 --build-arg GIT_SHA=$FULL_SHA');
+    expect(manualDeploy).toContain('nice -n 19 ionice -c 3 timeout --kill-after=30s 540s docker build');
     expect(manualDeploy).toContain('grep -q "\\"version\\":\\"$FULL_SHA\\""');
     expect(release).toContain('GIT_SHA=${{ github.sha }}');
   });
 
-  it('never lets a VM build outlive the run that started it', async () => {
+  it('builds off the 4 GB production VM in auto-deploy and stops any legacy VM build', async () => {
     const workflow = await repositoryFile('.github/workflows/auto-deploy-workers.yml');
 
-    // A leftover build from a cancelled run is stopped before the next one,
-    // in its own SSH call so the pattern cannot match (and kill) itself.
+    // Incident 3371896d & e1f466ec: running docker build on the 4 GB production
+    // VM starved the live workers container for 6-7 min and caused consecutive
+    // 90s timeouts on /api/cron/trivia-nightly-tournament. Build on the GitHub
+    // runner instead and stream only the prebuilt image to the VM.
+    expect(workflow).toContain('timeout --kill-after=30s 540s docker build --platform linux/amd64 --build-arg GIT_SHA=$SHA');
+    expect(workflow).toContain(`docker save "$IMAGE:$SHORT" "$IMAGE:latest" | gzip -1 | $SSH 'gunzip | docker load'`);
+    expect(workflow).not.toMatch(/\$SSH[^\n]*docker build/);
+    // Any legacy leftover build from an older run is still cleaned up first.
     expect(workflow).toContain(`$SSH "pkill -f 'docker buil[d] --build-arg GIT_SHA'`);
-    expect(workflow.indexOf("pkill -f 'docker buil[d]")).toBeLessThan(workflow.indexOf('timeout --kill-after=30s 540s docker build'));
     expect(workflow).not.toMatch(/pkill[^\n]*docker build/);
-    // The build itself is bounded well inside the 15-minute job.
-    expect(workflow).toContain('timeout --kill-after=30s 540s docker build --build-arg GIT_SHA=$SHA');
     expect(workflow).toContain('timeout-minutes: 15');
   });
 

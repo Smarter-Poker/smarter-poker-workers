@@ -9,6 +9,7 @@
  */
 import twilio from 'twilio';
 import { inspectEnvValueHygiene } from './envHygiene.js';
+import { getSupabase } from './supabase.js';
 
 type TwilioClient = ReturnType<typeof twilio>;
 
@@ -82,12 +83,42 @@ function formatPhoneNumber(phone: string): string | null {
 
 export interface SmsResult {
   success: boolean;
+  suppressed?: boolean;
   messageId?: string;
   status?: string;
   reason?: string;
 }
 
-export async function sendSMS(to: string, body: string): Promise<SmsResult> {
+export interface SendSmsOptions {
+  suppressionCheck?: (phone: string) => Promise<boolean>;
+  statusCallback?: string;
+}
+
+export function smsStatusCallbackUrl(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const explicit = (env.TWILIO_STATUS_CALLBACK_URL ?? '').trim();
+  if (explicit) return explicit;
+  const base = (env.DIGEST_PUBLIC_BASE_URL ?? '').trim() || 'https://smarter.poker';
+  return `${base.replace(/\/+$/, '')}/api/webhooks/twilio-status`;
+}
+
+export async function isSmsNumberSuppressed(phone: string): Promise<boolean> {
+  try {
+    if (!(process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()) return false;
+    const supabase = getSupabase();
+    const { data, error } = await supabase.rpc('fn_sms_number_is_suppressed', { p_phone: phone });
+    return !error && data === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function sendSMS(
+  to: string,
+  body: string,
+  options: SendSmsOptions = {},
+): Promise<SmsResult> {
   const { client, from, reason } = getClient();
   if (!client || !from) {
     console.debug('[SMS MOCK]', to, body);
@@ -97,8 +128,23 @@ export async function sendSMS(to: string, body: string): Promise<SmsResult> {
   const formatted = formatPhoneNumber(to);
   if (!formatted) return { success: false, reason: 'Invalid phone number' };
 
+  const checkSuppressed = options.suppressionCheck ?? isSmsNumberSuppressed;
+  if (await checkSuppressed(formatted)) {
+    return {
+      success: false,
+      suppressed: true,
+      reason: 'number refused by the carrier (suppressed)',
+    };
+  }
+
   try {
-    const message = await client.messages.create({ body, from, to: formatted });
+    const statusCallback = options.statusCallback ?? smsStatusCallbackUrl();
+    const message = await client.messages.create({
+      body,
+      from,
+      to: formatted,
+      statusCallback,
+    });
     return { success: true, messageId: message.sid, status: message.status };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
