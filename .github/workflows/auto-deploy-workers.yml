@@ -80,7 +80,7 @@ jobs:
           printf '%s\n' "$HOST_KEY" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
 
-      - name: Ship the tree, build on the VM, cut over, verify the revision
+      - name: Build off-VM, load on the VM, cut over, verify the revision
         env:
           HOST: ${{ secrets.WORKERS_HOST }}
           SHA: ${{ github.sha }}
@@ -94,20 +94,24 @@ jobs:
           IMAGE=ghcr.io/smarter-poker/smarter-poker-workers
           SERVICE=smarter-poker-workers
 
-          echo "::group::Ship tree $SHORT"
-          git archive --format=tar HEAD | $SSH 'rm -rf /opt/workers-build && mkdir -p /opt/workers-build && tar -x -C /opt/workers-build'
+          echo "::group::Build image $SHORT on GitHub runner (off production VM)"
+          # 2026-12-03 (incidents 3371896d & e1f466ec): running `docker build`
+          # directly on the 4 GB CPX21 production VM starved the serving
+          # container for 6-7 minutes during npm ci / tsc / pip install,
+          # causing consecutive 90s OpenClaw timeouts on
+          # /api/cron/trivia-nightly-tournament. Build the linux/amd64 image
+          # on the GitHub Actions runner instead and stream only the prebuilt
+          # image tarball to the VM (still GHCR-free).
+          timeout --kill-after=30s 540s docker build --platform linux/amd64 --build-arg GIT_SHA=$SHA --label org.opencontainers.image.revision=$SHORT -t "$IMAGE:$SHORT" -t "$IMAGE:latest" .
           echo "::endgroup::"
 
-          echo "::group::Build on the VM"
-          # 2026-11-07: a run cancelled at the job timeout dropped SSH but left its
-          # docker build running on the VM; it starved the 4 GB host until the
-          # serving container went unhealthy and SSH stopped answering. A build
-          # can no longer outlive its run: any build a previous run left behind
-          # is stopped first (separate call; the [d] keeps the pattern from
-          # matching its own command line), and this build is killed at 540s,
-          # well inside the job's 15 minutes. Killing the client cancels it.
+          echo "::group::Stream prebuilt image $SHORT to VM"
+          # Stop any legacy on-VM build left behind by an earlier run (separate
+          # SSH call; the [d] keeps the pattern from matching its own command
+          # line) and remove any stale /opt/workers-build scratch directory.
           $SSH "pkill -f 'docker buil[d] --build-arg GIT_SHA' && echo 'stopped a build a previous run left running' || true"
-          $SSH "cd /opt/workers-build && timeout --kill-after=30s 540s docker build --build-arg GIT_SHA=$SHA --label org.opencontainers.image.revision=$SHORT -t $IMAGE:latest . >/tmp/workers-build.log 2>&1 && echo BUILD_OK || { tail -40 /tmp/workers-build.log; exit 2; }"
+          $SSH "rm -rf /opt/workers-build || true"
+          docker save "$IMAGE:$SHORT" "$IMAGE:latest" | gzip -1 | $SSH 'gunzip | docker load'
           echo "::endgroup::"
 
           echo "::group::Cut over"
@@ -125,8 +129,9 @@ jobs:
               && printf '%s' "$HEALTH" | grep -q "\"version\":\"$SHA\"" \
               && printf '%s' "$HEALTH" | grep -q '"envHygiene":{"ok":true'; then
               echo "running $REV, healthy: $HEALTH"
+              $SSH 'docker image prune -f --filter "until=24h" >/dev/null 2>&1 || true'
               echo "### Workers deployed" >> "$GITHUB_STEP_SUMMARY"
-              echo "Revision \`$SHA\` is running on the VM and /health reports that exact revision with clean env hygiene." >> "$GITHUB_STEP_SUMMARY"
+              echo "Revision \`$SHA\` was built off-VM, loaded onto the VM, and /health reports that exact revision with clean env hygiene." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 5

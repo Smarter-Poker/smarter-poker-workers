@@ -47,14 +47,27 @@ function requestTimeoutMs(): number {
 
 type FetchInput = Parameters<typeof fetch>[0];
 
-async function fetchWithTimeout(input: FetchInput, init?: RequestInit): Promise<Response> {
+export async function fetchWithTimeout(
+  input: FetchInput,
+  init?: RequestInit,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Response> {
   const ms = requestTimeoutMs();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ms);
+  timer.unref?.();
+  const callerSignal = init?.signal ?? undefined;
+  const signal = callerSignal
+    ? AbortSignal.any([callerSignal, controller.signal])
+    : controller.signal;
   try {
-    return await fetch(input, { ...init, signal: controller.signal });
+    return await fetchImpl(input, { ...init, signal });
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    if (timedOut && err instanceof Error && err.name === 'AbortError') {
       const url =
         typeof input === 'string' ? input : String((input as { url?: string }).url ?? input);
       // Say WHICH call and for HOW LONG. The whole reason this exists is that
