@@ -17,8 +17,11 @@
  *                       parses background-image + <h1><a> + title.
  *   Box 3 CardPlayer  — RSS only (HTML returns 403).
  *   Box 4 WSOP        — direct scrape of /news/. Multiple regex patterns.
- *   Box 5 Poker.org   — sitemap scrape (article-YYYY-M.xml). Title
- *                       reconstructed from URL slug.
+ *   Box 5 Poker.org   — sitemap scrape (article-YYYY-M.xml). Title read
+ *                       from the article page (og:title first); a story
+ *                       with no headline on its page is skipped. Stored
+ *                       rows saved with an address-built title are healed
+ *                       a bounded number per run (healPokerOrgHeadlines).
  *   Box 6 Pokerfuse   — direct scrape of homepage. /latest-news/YYYY/M
  *                       URL pattern + h2/h3 fallback patterns.
  *
@@ -878,7 +881,90 @@ async function scrapeCardPlayer(html: string, source: NewsSource): Promise<Artic
   return articles;
 }
 
-async function scrapePokerOrg(_html: string, source: NewsSource): Promise<Article[]> {
+/**
+ * The headline the article page itself publishes, never one rebuilt from its
+ * web address.
+ *
+ * WHY (2026-12-03). Poker.org's sitemap lists only addresses, so its stories
+ * were titled by splitting the slug: "Its Unfair Shaun Deeb Names His Huge
+ * Favorite For Wsop Poy" for "'It's unfair': Shaun Deeb names his huge
+ * favorite for WSOP POY". Punctuation, acronyms, decimals and apostrophes were
+ * all lost, 1,083 stories carried those headlines, and the monthly magazine
+ * had to refuse to print every one of them. The page was already being
+ * fetched for its image; its og:title is the real headline.
+ *
+ * Order: og:title, twitter:title, JSON-LD headline, the first <h1>, <title>.
+ * A trailing " | <site>" or " - <site>" is removed. Returns null when the
+ * page has no usable headline, so a caller skips the story instead of
+ * inventing one.
+ */
+export function extractArticleTitle(
+  html: string | null | undefined,
+  siteName = '',
+): string | null {
+  if (!html) return null;
+  const metaContent = (attr: 'property' | 'name', key: string): string | null => {
+    const k = key.replace(/[.:]/g, (ch) => `\\${ch}`);
+    // Quote-aware: a headline in double quotes may hold an apostrophe
+    // ("'It's unfair': ..."), and one in single quotes a double quote.
+    const value = `(?:"([^"]*)"|'([^']*)')`;
+    const a = html.match(new RegExp(`<meta[^>]+${attr}=["']${k}["'][^>]*\\scontent=${value}`, 'i'));
+    if (a) return a[1] ?? a[2] ?? null;
+    const b = html.match(new RegExp(`<meta[^>]+content=${value}[^>]*\\s${attr}=["']${k}["']`, 'i'));
+    return b ? (b[1] ?? b[2] ?? null) : null;
+  };
+  const jsonLdHeadline = (): string | null => {
+    for (const m of html.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+      const h = (m[1] ?? '').match(/"headline"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      if (h?.[1]) {
+        try {
+          return JSON.parse(`"${h[1]}"`) as string;
+        } catch {
+          return h[1];
+        }
+      }
+    }
+    return null;
+  };
+  const candidates = [
+    () => metaContent('property', 'og:title'),
+    () => metaContent('name', 'twitter:title'),
+    jsonLdHeadline,
+    () => html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i)?.[1] ?? null,
+    () => html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? null,
+  ];
+  const escapedSite = siteName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const suffix = escapedSite
+    ? new RegExp(`\\s*[|\\-\\u2013\\u2014:]\\s*${escapedSite}\\s*$`, 'i')
+    : null;
+  for (const read of candidates) {
+    let title = cleanText(read());
+    if (suffix) title = title.replace(suffix, '').trim();
+    if (title.length >= 10 && (!siteName || title.toLowerCase() !== siteName.toLowerCase())) {
+      return title;
+    }
+  }
+  return null;
+}
+
+/**
+ * The title the old Poker.org path built from a story's web address. Kept
+ * only to recognise rows saved with it, so they can be given their real
+ * headline; nothing is ever saved with this title any more.
+ */
+export function legacySlugTitle(url: string): string {
+  const urlPath = url.replace('https://www.poker.org', '').replace(/\/$/, '');
+  const segments = urlPath.split('/');
+  const slugWithId = segments[segments.length - 1] ?? '';
+  const slug = slugWithId.replace(/-[a-zA-Z0-9]{10,}$/, '');
+  return slug
+    .split('-')
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ')
+    .slice(0, 100);
+}
+
+export async function scrapePokerOrg(_html: string, source: NewsSource): Promise<Article[]> {
   const articles: Article[] = [];
   const seen = new Set<string>();
   const now = new Date();
@@ -903,23 +989,100 @@ async function scrapePokerOrg(_html: string, source: NewsSource): Promise<Articl
       if (!url.includes('/latest-news/')) continue;
       if (seen.has(url)) continue;
       seen.add(url);
-      const urlPath = url.replace('https://www.poker.org', '').replace(/\/$/, '');
-      const segments = urlPath.split('/');
-      const slugWithId = segments[segments.length - 1] ?? '';
-      const slug = slugWithId.replace(/-[a-zA-Z0-9]{10,}$/, '');
-      const title = slug
-        .split('-')
-        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-        .join(' ')
-        .slice(0, 100);
-      if (!title || title.length < 15) continue;
       const articleHtml = await fetchPage(url);
+      // No page, or no headline on it: skip the story. The next run tries
+      // again; a headline rebuilt from the address is never saved.
+      const title = extractArticleTitle(articleHtml, source.name);
+      if (!title) continue;
       let image = extractArticleImage(articleHtml, url);
       if (!image) image = getContextualFallbackImage(title);
       articles.push({ url, title, image, source });
     }
   }
   return articles;
+}
+
+/** Rows given their real headline per run, at most. */
+const POKER_ORG_HEAL_LIMIT = 40;
+/**
+ * No new batch of page fetches starts after this long, so the pass always
+ * finishes inside the dispatcher's 120 s client timeout.
+ */
+const POKER_ORG_HEAL_BUDGET_MS = 60_000;
+/** Page fetches in flight at once while healing. */
+const POKER_ORG_HEAL_CONCURRENCY = 5;
+/** Rows read per page while looking for address-built headlines. */
+const POKER_ORG_HEAL_PAGE = 500;
+
+/**
+ * Gives stored Poker.org stories whose headline was rebuilt from the address
+ * their real headline, newest first, a bounded number per run.
+ *
+ * The upsert ignores duplicates, so fixing the scraper alone would never
+ * touch the 1,083 rows already saved. Each run reads the page of up to
+ * POKER_ORG_HEAL_LIMIT such rows and updates title and excerpt only when the
+ * page publishes a headline. The slug, which links depend on, is left alone.
+ * Once no row's title equals the address-built one, the pass reads and
+ * fetches nothing more than the scan.
+ */
+export async function healPokerOrgHeadlines(
+  limit = POKER_ORG_HEAL_LIMIT,
+  budgetMs = POKER_ORG_HEAL_BUDGET_MS,
+): Promise<{ checked: number; healed: number }> {
+  const startedAt = Date.now();
+  const supabase = getSupabase();
+  const weak: Array<{ id: string; source_url: string }> = [];
+  for (let from = 0; weak.length < limit * 2; from += POKER_ORG_HEAL_PAGE) {
+    const { data, error } = await supabase
+      .from('poker_news')
+      .select('id, title, source_url')
+      .eq('source_name', 'Poker.org')
+      .order('scraped_at', { ascending: false })
+      .range(from, from + POKER_ORG_HEAL_PAGE - 1);
+    if (error) {
+      console.warn(`[news-scraper] poker.org heal read error: ${error.message}`);
+      break;
+    }
+    const rows = (data ?? []) as Array<{ id: string; title: string | null; source_url: string | null }>;
+    for (const row of rows) {
+      if (row.source_url && row.title && row.title === legacySlugTitle(row.source_url)) {
+        weak.push({ id: row.id, source_url: row.source_url });
+      }
+    }
+    if (rows.length < POKER_ORG_HEAL_PAGE) break;
+  }
+
+  let healed = 0;
+  let checked = 0;
+  let batchSize = POKER_ORG_HEAL_CONCURRENCY;
+  // Up to twice the limit is tried, so a few pages that no longer load
+  // cannot hold back the rest.
+  for (
+    let i = 0;
+    i < weak.length && healed < limit && Date.now() - startedAt < budgetMs;
+    i += batchSize
+  ) {
+    batchSize = Math.min(POKER_ORG_HEAL_CONCURRENCY, limit - healed);
+    const batch = weak.slice(i, i + batchSize);
+    const outcomes = await Promise.all(
+      batch.map(async (row) => {
+        const title = extractArticleTitle(await fetchPage(row.source_url), 'Poker.org');
+        if (!title) return false;
+        const { error } = await supabase
+          .from('poker_news')
+          .update({ title, excerpt: title.slice(0, 150) })
+          .eq('id', row.id);
+        if (error) {
+          console.warn(`[news-scraper] poker.org heal write error: ${error.message}`);
+          return false;
+        }
+        return true;
+      }),
+    );
+    checked += batch.length;
+    healed += outcomes.filter(Boolean).length;
+  }
+  return { checked, healed };
 }
 
 async function scrapePokerNewsVideos(html: string, source: NewsSource): Promise<Article[]> {
@@ -1151,16 +1314,24 @@ export async function newsScraper(c: Context) {
     sources: Record<string, SourceStats>;
     totalSaved: number;
     archived: number;
+    pokerOrgHeal: { checked: number; healed: number };
     errors: string[];
   } = {
     sources: {},
     totalSaved: 0,
     archived: 0,
+    pokerOrgHeal: { checked: 0, healed: 0 },
     errors: [],
   };
 
   try {
     const newsPosterId = await getNewsPosterId();
+    // Runs beside the sources so it adds no wall-clock time to the run.
+    const pokerOrgHeal = healPokerOrgHeadlines().catch((error: unknown) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      results.errors.push(`Poker.org heal: ${msg}`);
+      return { checked: 0, healed: 0 };
+    });
 
     const sourceResults = await Promise.allSettled(
       NEWS_SOURCES.map(async (source) => {
@@ -1211,6 +1382,7 @@ export async function newsScraper(c: Context) {
       }
     }
 
+    results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
 
     return c.json({
