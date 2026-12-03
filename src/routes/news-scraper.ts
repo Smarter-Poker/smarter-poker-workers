@@ -44,6 +44,7 @@
 import type { Context } from 'hono';
 import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
+import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
 
 const CONFIG = {
   MAX_ARTICLES_PER_SOURCE: 5,
@@ -52,7 +53,7 @@ const CONFIG = {
   IMAGE_PROXY_TIMEOUT: 5000,
 } as const;
 
-const NEWS_POSTER_UUID = '2d1cd6c3-5700-4af9-a271-d4863fdab20d';
+export const NEWS_POSTER_UUID = '2d1cd6c3-5700-4af9-a271-d4863fdab20d';
 
 const rssParser = new RssParser({
   customFields: {
@@ -185,7 +186,7 @@ const POKER_IMAGE_ROTATION = [
 ];
 let rotationIndex = 0;
 
-function getContextualFallbackImage(title: string): string {
+export function getContextualFallbackImage(title: string): string {
   const lower = title.toLowerCase();
   for (const [keyword, image] of Object.entries(KEYWORD_IMAGES)) {
     if (lower.includes(keyword)) return image;
@@ -654,13 +655,16 @@ async function scrapeRSS(source: NewsSource): Promise<Article[]> {
 
       let image = extractRssImage(item as unknown as Record<string, unknown>);
 
-      if (!image && item.link && source.name === 'CardPlayer') {
-        image = await extractCardPlayerImage(item.link);
-      }
-
-      if (!image && item.link && source.name !== 'CardPlayer') {
+      // The article's own og:image comes first for every source, CardPlayer
+      // included. CardPlayer used to skip it on the belief that its pages
+      // refuse us, and 29% of its stories went out with a stock picture.
+      if (!image && item.link) {
         const articleHtml = await fetchArticlePage(item.link);
         image = extractArticleImage(articleHtml, item.link);
+      }
+
+      if (!image && item.link && source.name === 'CardPlayer') {
+        image = await extractCardPlayerImage(item.link);
       }
 
       if (!image && item.link && source.name !== 'CardPlayer') {
@@ -1306,7 +1310,33 @@ async function archiveOldArticles(): Promise<number> {
 interface SourceStats {
   found: number;
   saved: number;
+  mirrored?: number;
+  mirrorFailed?: number;
   error?: string;
+}
+
+/**
+ * Sources whose pictures are copied to our storage when the story is pulled
+ * in. CardPlayer serves multi-megabyte originals from behind Cloudflare, and
+ * fetching them on every page view through /api/proxy is what made its
+ * pictures fail. The nightly image sweep copies every other source's
+ * pictures later; these get it before the story is ever shown.
+ */
+export const MIRROR_IMAGE_SOURCES = new Set(['CardPlayer']);
+
+/**
+ * Points `article.image` at our own copy of the publisher picture. Returns
+ * true when the story now carries our copy. A stock placeholder is left
+ * alone; a picture that cannot be copied stays as it is (the page's proxy
+ * may still load it, and the nightly sweep decides whether it is broken).
+ */
+export async function mirrorArticleImage(article: Article): Promise<boolean> {
+  if (!article.image || /(^|\.)pexels\.com\//i.test(article.image.replace(/^https?:\/\//, ''))) return false;
+  if (isMirroredNewsImage(article.image)) return true;
+  const copy = await mirrorNewsImage(article.image, { referer: `${article.source.baseUrl}/` }).catch(() => null);
+  if (!copy) return false;
+  article.image = copy;
+  return true;
 }
 
 export async function newsScraper(c: Context) {
@@ -1340,6 +1370,11 @@ export async function newsScraper(c: Context) {
           const sourceStats: SourceStats = { found: articles.length, saved: 0 };
 
           for (const article of articles) {
+            if (MIRROR_IMAGE_SOURCES.has(source.name)) {
+              const mirrored = await mirrorArticleImage(article);
+              if (mirrored) sourceStats.mirrored = (sourceStats.mirrored ?? 0) + 1;
+              else sourceStats.mirrorFailed = (sourceStats.mirrorFailed ?? 0) + 1;
+            }
             const saved = await saveArticle(article, newsPosterId);
             if (saved) sourceStats.saved++;
           }

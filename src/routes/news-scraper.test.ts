@@ -32,8 +32,18 @@ vi.mock('../lib/supabase.js', () => ({
   }),
 }));
 
+vi.mock('../lib/newsImageMirror.js', () => ({
+  isMirroredNewsImage: (u: string) => u.includes('/public/images/news-mirror/'),
+  mirrorNewsImage: vi.fn(async (u: string, o: { referer?: string }) =>
+    u.includes('refused') || o.referer !== 'https://www.cardplayer.com/'
+      ? null
+      : 'https://kuklfnapbkmacvwxktbh.supabase.co/storage/v1/object/public/images/news-mirror/www.cardplayer.com/abc'),
+}));
+
 import {
   extractArticleTitle,
+  mirrorArticleImage,
+  MIRROR_IMAGE_SOURCES,
   healPokerOrgHeadlines,
   legacySlugTitle,
   scrapePokerOrg,
@@ -229,5 +239,40 @@ describe('Poker.org headline source contract', () => {
     const body = src.slice(start, src.indexOf('\n}\n', start));
     expect(body).toContain('extractArticleTitle(articleHtml');
     expect(body).not.toMatch(/legacySlugTitle|\.split\('-'\)/);
+  });
+});
+
+describe('CardPlayer pictures are kept on our storage', () => {
+  const cardPlayer = {
+    box: 3,
+    name: 'CardPlayer',
+    type: 'rss' as const,
+    url: 'https://www.cardplayer.com/poker-news.rss',
+    baseUrl: 'https://www.cardplayer.com',
+    icon: '♣️',
+    category: 'news',
+  };
+
+  it('copies CardPlayer pictures when the story is pulled in', async () => {
+    expect(MIRROR_IMAGE_SOURCES.has('CardPlayer')).toBe(true);
+    const article = { url: 'https://www.cardplayer.com/poker-news/1-a', title: 'A headline long enough', image: 'https://www.cardplayer.com/wp-content/uploads/2026/12/Walsworth.jpeg', source: cardPlayer };
+    expect(await mirrorArticleImage(article)).toBe(true);
+    expect(article.image).toContain('/storage/v1/object/public/images/news-mirror/');
+  });
+
+  it('keeps the original when the copy fails and never copies a stock placeholder', async () => {
+    const refused = { url: 'u', title: 't', image: 'https://www.cardplayer.com/wp-content/uploads/refused.jpg', source: cardPlayer };
+    expect(await mirrorArticleImage(refused)).toBe(false);
+    expect(refused.image).toBe('https://www.cardplayer.com/wp-content/uploads/refused.jpg');
+    const stock = { url: 'u', title: 't', image: 'https://images.pexels.com/photos/1/p.jpeg?w=600', source: cardPlayer };
+    expect(await mirrorArticleImage(stock)).toBe(false);
+  });
+
+  it('reads the article og:image for CardPlayer before any fallback', () => {
+    const src = readFileSync(new URL('./news-scraper.ts', import.meta.url), 'utf8');
+    const body = src.slice(src.indexOf('async function scrapeRSS('), src.indexOf('async function scrapeMSPT('));
+    expect(body).toMatch(/if \(!image && item\.link\) \{\s*const articleHtml = await fetchArticlePage\(item\.link\);/);
+    expect(body.indexOf('fetchArticlePage(item.link)')).toBeLessThan(body.indexOf('extractCardPlayerImage(item.link)'));
+    expect(src).toMatch(/if \(MIRROR_IMAGE_SOURCES\.has\(source\.name\)\) \{\s*const mirrored = await mirrorArticleImage\(article\);[\s\S]{0,300}await saveArticle\(article/);
   });
 });
