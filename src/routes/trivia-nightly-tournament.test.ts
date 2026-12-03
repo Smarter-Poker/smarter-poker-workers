@@ -298,4 +298,67 @@ describe('bounded database waits (incident 3371896d, 2026-11-30)', () => {
     expect(isPreExecutionUnavailable({ data: null, error: { message: 'x', code: 'PGRST116' }, status: 503 })).toBe(false);
     expect(isPreExecutionUnavailable({ data: null, error: null, status: 503 })).toBe(false);
   });
+
+  it('an aborted RPC that rejects after timeout produces zero unhandled rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      let clock = 0;
+      const rpc: NightlyRpc = (fn, _args, signal) => {
+        if (fn === NIGHTLY_ACQUIRE_RPC) return Promise.resolve(OWNER);
+        if (fn === NIGHTLY_RELEASE_RPC) return Promise.resolve({ data: { released: true }, error: null });
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
+          }, { once: true });
+        });
+      };
+      const out = await runNightlyTournamentOwner({
+        rpc,
+        env: { TRIVIA_TOURNAMENTS_ENABLED: 'true', TRIVIA_TOURNAMENT_HORSES_ENABLED: 'true' },
+        now: () => clock,
+        sleep: async (ms: number) => { clock += ms; },
+        callTimer: (ms: number, signal: AbortSignal) => new Promise<void>((resolve) => {
+          setImmediate(() => {
+            if (signal.aborted) return;
+            clock += ms;
+            resolve();
+          });
+        }),
+        holderId: 'workers:test:abort:1',
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(out.status).toBe(500);
+      expect(out.body.errors).toEqual([{ step: 'tick', error: 'tick_timeout_outcome_unknown' }]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('never sleeps past tickDeadlineAt into the lease-release reserve', async () => {
+    const slept: number[] = [];
+    const h = boundedHarness({
+      [NIGHTLY_ACQUIRE_RPC]: [OWNER],
+      [NIGHTLY_TICK_RPC]: [
+        { data: { healthy: true, next_poll_ms: 4_000 }, advanceMs: 10_000 },
+        { data: { healthy: true, next_poll_ms: 60_000 } },
+      ],
+    });
+    const out = await runNightlyTournamentOwner({
+      ...h.deps,
+      budgetMs: 45_000,
+      hardDeadlineMs: 25_000,
+      sleep: async (ms: number) => {
+        slept.push(ms);
+        await h.deps.sleep(ms);
+      },
+    });
+    expect(out.status).toBe(200);
+    expect(slept).toEqual([]);
+    expect(h.count(NIGHTLY_TICK_RPC)).toBe(1);
+    expect(h.calls.at(-1)?.fn).toBe(NIGHTLY_RELEASE_RPC);
+    expect(Number(out.body.ms)).toBeLessThanOrEqual(15_000);
+  });
 });
