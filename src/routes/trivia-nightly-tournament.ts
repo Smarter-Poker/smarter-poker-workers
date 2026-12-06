@@ -36,6 +36,7 @@ import type { Context } from 'hono';
 import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { getSupabase } from '../lib/supabase.js';
+import { resendSender, runNightlyEmailReminders } from './triviaNightlyEmailReminder.js';
 
 export const NIGHTLY_ACQUIRE_RPC = 'trivia_tournament_scheduler_acquire';
 export const NIGHTLY_TICK_RPC = 'trivia_tournament_scheduler_tick';
@@ -310,6 +311,22 @@ export async function triviaNightlyTournament(c: Context) {
   }
   try {
     const supabase = getSupabase();
+    // Backup email for entrants with no device alerts (2026-12-06). Bounded,
+    // never throws, and runs before the owner so it cannot eat the owner's budget.
+    const resendKey = (process.env.RESEND_API_KEY ?? '').trim();
+    if (resendKey) {
+      const email = await runNightlyEmailReminders({
+        rpc: async (fn, args) => {
+          const { data, error } = await supabase.rpc(fn, args);
+          return { data, error };
+        },
+        send: resendSender(resendKey),
+        from: (process.env.TRIVIA_EMAIL_FROM ?? '').trim() || undefined,
+      });
+      if (email.claimed > 0 || email.error) {
+        console.log(JSON.stringify({ event: 'trivia_nightly_email_reminder', ...email }));
+      }
+    }
     const outcome = await runNightlyTournamentOwner({
       rpc: (fn, args, signal) => {
         const call = supabase.rpc(fn, args);
