@@ -11,17 +11,23 @@
  *      outside inbox and no email unsubscribe. Outside that window it returns
  *      nothing and this costs one cheap call.
  *   2. One Resend email per claim, each with its own short timeout.
- *   3. trivia_nightly_email_reminder_mark_v1 records sent or failed.
+ *   3. trivia_nightly_email_reminder_mark_v1 records sent or failed, or
+ *      releases a claim that was never attempted so the next minute's run
+ *      picks it up again.
  *
- * The whole step has its own budget (EMAIL_STEP_BUDGET_MS) and never throws, so
- * it can never delay or fail the tournament owner that runs after it. A claim
- * is recorded before the send: a crash loses one email, never sends two.
+ * The step never throws and every database call carries an abort signal, so
+ * no stall can hold it past its budget. The route runs it ALONGSIDE the
+ * tournament owner, never in front of it (2026-12-06 audit: run first, a slow
+ * claim plus N slow marks delayed the 8 PM start by 20 + N x 20 seconds). A
+ * claim is recorded before the send: a crash loses one email, never sends two.
  */
 export const EMAIL_CLAIM_RPC = 'trivia_nightly_email_reminder_claim_v1';
 export const EMAIL_MARK_RPC = 'trivia_nightly_email_reminder_mark_v1';
 export const EMAIL_LEAD_MINUTES = 6;
 export const EMAIL_STEP_BUDGET_MS = 12_000;
 export const EMAIL_SEND_TIMEOUT_MS = 5_000;
+/** A mark after the step deadline still gets this long: an outcome must be written. */
+export const EMAIL_MARK_GRACE_MS = 3_000;
 export const RESEND_URL = 'https://api.resend.com/emails';
 export const DEFAULT_TRIVIA_FROM = 'Smarter.Poker Trivia <alerts@smarter.poker>';
 
@@ -35,7 +41,7 @@ export interface EmailClaim {
 }
 
 export interface EmailStepDeps {
-  rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: { message?: string } | null }>;
+  rpc: (fn: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<{ data: unknown; error: { message?: string } | null }>;
   send: (mail: { from: string; to: string; subject: string; text: string }) => Promise<{ id?: string }>;
   from?: string;
   now?: () => number;
@@ -46,6 +52,10 @@ export interface EmailStepResult {
   claimed: number;
   sent: number;
   failed: number;
+  /** Claims returned to the queue because the budget ran out before their send. */
+  released: number;
+  /** Outcomes the database did not record (error or no matching claim row). */
+  unmarked: number;
   error?: string;
 }
 
@@ -58,15 +68,20 @@ export function startLabel(startTime: string | null | undefined): string {
   return `${label} CT`;
 }
 
+/** One line, no control characters, bounded: a display name cannot add lines to the email. */
+export function safeName(value: string | null | undefined): string {
+  return String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
 export function buildReminderEmail(claim: EmailClaim): { subject: string; text: string } {
   const when = startLabel(claim.start_time);
   const url = `https://smarter.poker/hub/trivia/tournaments?tournamentId=${encodeURIComponent(claim.tournament_id)}`;
-  const name = (claim.display_name || '').trim();
+  const name = safeName(claim.display_name);
   const subject = `Nightly Trivia Starts At ${when}: Open It Now`;
   const text = [
     name ? `Hi ${name},` : 'Hi,',
     '',
-    `You are entered in tonight's Nightly Trivia. Round 1 opens at ${when}.`,
+    `You are entered in Nightly Trivia. Round 1 opens at ${when}.`,
     'A player who does not open Round 1 before it closes is out, so open the tournament page now and your questions load by themselves:',
     '',
     url,
@@ -88,18 +103,20 @@ function isClaim(value: unknown): value is EmailClaim {
 export async function runNightlyEmailReminders(deps: EmailStepDeps): Promise<EmailStepResult> {
   const now = deps.now ?? Date.now;
   const deadline = now() + (deps.budgetMs ?? EMAIL_STEP_BUDGET_MS);
-  const result: EmailStepResult = { claimed: 0, sent: 0, failed: 0 };
+  const result: EmailStepResult = { claimed: 0, sent: 0, failed: 0, released: 0, unmarked: 0 };
+  const budgetLeft = () => AbortSignal.timeout(Math.max(1, deadline - now()));
   try {
-    const { data, error } = await deps.rpc(EMAIL_CLAIM_RPC, { p_lead_minutes: EMAIL_LEAD_MINUTES });
+    const { data, error } = await deps.rpc(EMAIL_CLAIM_RPC, { p_lead_minutes: EMAIL_LEAD_MINUTES }, budgetLeft());
     if (error) throw new Error(error.message || 'claim_failed');
     const claims = ((data as { claims?: unknown[] } | null)?.claims ?? []).filter(isClaim);
     result.claimed = claims.length;
     for (const claim of claims) {
-      let status: 'sent' | 'failed' = 'failed';
+      let status: 'sent' | 'failed' | 'released' = 'failed';
       let providerId: string | null = null;
       let failure: string | null = null;
       if (now() >= deadline) {
-        failure = 'step_budget_exhausted';
+        // Never attempted: hand it back so the next run (one minute later) sends it.
+        status = 'released';
       } else {
         try {
           const mail = buildReminderEmail(claim);
@@ -110,14 +127,17 @@ export async function runNightlyEmailReminders(deps: EmailStepDeps): Promise<Ema
           failure = (err instanceof Error ? err.message : String(err)).slice(0, 200);
         }
       }
-      if (status === 'sent') result.sent += 1; else result.failed += 1;
+      if (status === 'sent') result.sent += 1;
+      else if (status === 'released') result.released += 1;
+      else result.failed += 1;
       try {
-        await deps.rpc(EMAIL_MARK_RPC, {
+        const marked = await deps.rpc(EMAIL_MARK_RPC, {
           p_tournament_id: claim.tournament_id, p_user_id: claim.user_id,
           p_status: status, p_provider_id: providerId, p_error: failure,
-        });
+        }, AbortSignal.timeout(Math.max(EMAIL_MARK_GRACE_MS, deadline - now())));
+        if (marked?.error || marked?.data !== true) result.unmarked += 1;
       } catch {
-        // The claim row already prevents a second send; the outcome is logged by the caller.
+        result.unmarked += 1;
       }
     }
   } catch (err) {

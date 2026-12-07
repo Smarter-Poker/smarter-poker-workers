@@ -311,22 +311,22 @@ export async function triviaNightlyTournament(c: Context) {
   }
   try {
     const supabase = getSupabase();
-    // Backup email for entrants with no device alerts (2026-12-06). Bounded,
-    // never throws, and runs before the owner so it cannot eat the owner's budget.
+    // Backup email for entrants with no device alerts (2026-12-06). It runs
+    // ALONGSIDE the owner, never in front of it: the owner starts at once and
+    // the email step cannot delay the event start whatever the database or
+    // Resend do. The step never throws and is bounded by its own budget.
     const resendKey = (process.env.RESEND_API_KEY ?? '').trim();
-    if (resendKey) {
-      const email = await runNightlyEmailReminders({
-        rpc: async (fn, args) => {
-          const { data, error } = await supabase.rpc(fn, args);
-          return { data, error };
-        },
-        send: resendSender(resendKey),
-        from: (process.env.TRIVIA_EMAIL_FROM ?? '').trim() || undefined,
-      });
-      if (email.claimed > 0 || email.error) {
-        console.log(JSON.stringify({ event: 'trivia_nightly_email_reminder', ...email }));
-      }
-    }
+    const emailStep = resendKey
+      ? runNightlyEmailReminders({
+          rpc: async (fn, args, signal) => {
+            const call = supabase.rpc(fn, args);
+            const { data, error } = await (signal ? call.abortSignal(signal) : call);
+            return { data, error };
+          },
+          send: resendSender(resendKey),
+          from: (process.env.TRIVIA_EMAIL_FROM ?? '').trim() || undefined,
+        })
+      : null;
     const outcome = await runNightlyTournamentOwner({
       rpc: (fn, args, signal) => {
         const call = supabase.rpc(fn, args);
@@ -338,6 +338,14 @@ export async function triviaNightlyTournament(c: Context) {
       holderId: nightlyHolderId(),
     });
     console.log(JSON.stringify({ event: 'trivia_nightly_tournament', status: outcome.status, ...outcome.body }));
+    if (emailStep) {
+      const [settled] = await Promise.allSettled([emailStep]);
+      const email = settled.status === 'fulfilled' ? settled.value : { error: String(settled.reason) };
+      if (('claimed' in email && email.claimed > 0) || email.error
+          || ('unmarked' in email && email.unmarked > 0)) {
+        console.log(JSON.stringify({ event: 'trivia_nightly_email_reminder', ...email }));
+      }
+    }
     return c.json(outcome.body, outcome.status);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
