@@ -14,6 +14,15 @@
  *
  * Volumetric baselines are learned per-hour via EWMA (10% new, 90% old).
  *
+ * One outage is one alert (2026-12-08). The firing event key is built from
+ * the outage's own identity (episode_key_ms), fixed at the first alert of an
+ * unbroken alerting spell and kept until recovery, so every later check of
+ * the same outage lands on the same inbox row (delivery_count goes up) and
+ * never opens another. Until then the key was built from last_alert_ms, which
+ * moves on every alert: the 2026-12-07 outage (the Ops Mac was off for seven
+ * hours) opened three separate critical ScraperDead rows, one per two-hour
+ * check. Stale and dead keep separate keys, so an escalation is still seen.
+ *
  * Idempotence: Supabase-persisted alert state (last_alert_ms, was_alerting)
  * gated by per-tier cooldown. STAGGERED on Hetzner secondary to close the
  * read/write race on the alert state row — see .memory/context/
@@ -43,12 +52,36 @@ interface FiringAlertRecord {
   alertname: 'ScraperDead' | 'ScraperStale';
 }
 
-interface AlertState {
+export interface AlertState {
   last_alert_ms: number;
   was_alerting: boolean;
   last_severity?: string | null;
   last_message?: string | null;
   firing_alerts?: FiringAlertRecord[];
+  /** Identity of the outage now alerting; null or absent when healthy. */
+  episode_key_ms?: number | null;
+}
+
+/**
+ * The identity of the outage a firing alert belongs to.
+ *
+ * Healthy before this check: a new outage. Its identity is the previous
+ * outage's last alert time, which recovery keeps in state for exactly this
+ * purpose: it differs from every earlier outage's identity, and it is the
+ * same on a retried run whose state write failed, so a retry cannot open a
+ * second row either.
+ *
+ * Already alerting: the same outage. Its identity is the one stored at its
+ * first alert. A state row written before identities were stored (an outage
+ * in progress at deploy) falls back to last_alert_ms once and is stable from
+ * then on.
+ */
+export function firingEpisodeKeyMs(alertState: AlertState): number {
+  if (alertState.was_alerting) {
+    const stored = Number(alertState.episode_key_ms);
+    if (Number.isFinite(stored) && stored >= 0 && alertState.episode_key_ms != null) return stored;
+  }
+  return alertState.last_alert_ms || 0;
 }
 
 interface Results {
@@ -148,7 +181,8 @@ async function sendSmartAlert(
 
   const fullMessage = `SCRAPER ALERT\n${source.toUpperCase()}: ${message}\nCheck: smarter.poker/api/poker/scraper-health`;
   const alertname: 'ScraperDead' | 'ScraperStale' = severity === 'dead' ? 'ScraperDead' : 'ScraperStale';
-  const firingEventKey = operationalEventKey(source, 'firing', severity, alertState.last_alert_ms || 0);
+  const episodeKeyMs = firingEpisodeKeyMs(alertState);
+  const firingEventKey = operationalEventKey(source, 'firing', severity, episodeKeyMs);
 
   const receipt = await recordOperationalAlert({
     source: 'workers.scraper-watchdog',
@@ -171,6 +205,7 @@ async function sendSmartAlert(
     last_severity: severity,
     last_message: message,
     firing_alerts: firingAlerts,
+    episode_key_ms: episodeKeyMs,
   });
   await appendAlertHistory(supabase, source, 'alert', fullMessage);
 }
@@ -240,6 +275,7 @@ async function sendRecoveryAlert(
     last_severity: null,
     last_message: null,
     firing_alerts: [],
+    episode_key_ms: null,
   });
   await appendAlertHistory(supabase, source, 'recovery', message);
 }
