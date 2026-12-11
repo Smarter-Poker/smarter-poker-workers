@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { installSupabaseSecretKey, resolveSupabaseSecretKey, isSupabaseSecretKey } from "./supabaseSecretKey.js";
 
-const SECRET = 'sb_secret_unitTestOnly_0123456789abcdef';
+const SECRET = 'sb_secret_fixture_synthetic_example_0000';
 const LEGACY = 'eyJunit.legacy.jwt';
 const quiet = { error: () => {} };
 
@@ -22,7 +22,7 @@ describe('engine Supabase secret key', () => {
 
   it('falls back to the legacy key and refuses a publishable or malformed app key without printing it', () => {
     expect(installSupabaseSecretKey({ SUPABASE_SERVICE_ROLE_KEY: LEGACY }, quiet)).toBe('legacy');
-    for (const bad of ['sb_publishable_abcdefghijklmnopqrstuvwxyz', 'sb_secret_short', 'garbage']) {
+    for (const bad of ['sb_publishable_fixture_synthetic_example', 'sb_secret_test', 'garbage']) {
       const env: Record<string, string | undefined> = { SUPABASE_SECRET_KEY: bad, SUPABASE_SERVICE_ROLE_KEY: LEGACY };
       const errors: string[] = [];
       expect(installSupabaseSecretKey(env, { error: (m) => errors.push(m) })).toBe('legacy');
