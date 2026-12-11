@@ -5,6 +5,7 @@
  * loaded yet (e.g., during Docker boot).
  */
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveSupabaseSecretKey } from './supabaseSecretKey.js';
 
 let cached: SupabaseClient | null = null;
 
@@ -87,10 +88,11 @@ export function getSupabase(): SupabaseClient {
   if (cached) return cached;
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  // This app's own named secret key is preferred (lib/supabaseSecretKey.ts).
+  const key = resolveSupabaseSecretKey(process.env).key;
 
   if (!url) throw new Error('[supabase] SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) not set');
-  if (!key) throw new Error('[supabase] SUPABASE_SERVICE_ROLE_KEY not set');
+  if (!key) throw new Error('[supabase] SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY not set');
 
   cached = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
