@@ -6,6 +6,9 @@
  * Future phases (2B.2) port cron handlers from pages/api/cron/*.js
  * in the World Hub repo into src/routes/*.ts here, wave by wave.
  */
+// First: this app's own named Supabase secret key, when configured, replaces
+// the shared legacy key before any module reads it (lib/supabaseSecretKey.ts).
+import './installSupabaseSecretKey.js';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { WorkerDrain, installWorkerShutdown } from './lib/workerDrain.js';
