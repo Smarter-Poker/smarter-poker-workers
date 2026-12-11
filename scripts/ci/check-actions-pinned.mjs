@@ -16,6 +16,11 @@
 //   uses: docker://image@sha256:<64 hex>        (pinned image digest)
 // Everything else fails.
 //
+// A workflow another lane owns alone (Club Arena's release-custody files) may
+// be listed in .github/actions-pin-pending.json with the reason it waits. That
+// list only shrinks: a listed file that is fully pinned, or no longer exists,
+// fails the check until it is removed from the list.
+//
 // Exit codes (CLAUDE.md 10.86: "I could not tell" has its own name):
 //   0  every `uses:` is pinned
 //   1  at least one `uses:` is not pinned (each one is listed)
@@ -80,18 +85,44 @@ function walk(dir, out) {
   return out;
 }
 
+export const PENDING_FILE = '.github/actions-pin-pending.json';
+
+export function readPending(root) {
+  const p = join(root, PENDING_FILE);
+  if (!existsSync(p)) return {};
+  const doc = JSON.parse(readFileSync(p, 'utf8'));
+  if (!doc || typeof doc.files !== 'object' || Array.isArray(doc.files)) {
+    throw new Error(`${PENDING_FILE} must hold a "files" object of path -> reason`);
+  }
+  return doc.files;
+}
+
 export function scanRepo(root) {
   const gh = join(root, '.github');
   if (!existsSync(gh)) return { unknown: `no .github directory under ${root}` };
+  const pending = readPending(root);
   const files = walk(gh, []);
   const violations = [];
+  const waiting = [];
   let total = 0;
+  const seenPending = new Set();
   for (const f of files) {
+    const rel = relative(root, f).split('\\').join('/');
     const { count, findings } = scanText(readFileSync(f, 'utf8'));
     total += count;
-    for (const v of findings) violations.push({ file: relative(root, f), ...v });
+    if (Object.hasOwn(pending, rel)) {
+      seenPending.add(rel);
+      if (findings.length === 0) {
+        violations.push({ file: rel, line: 1, ref: PENDING_FILE, why: `fully pinned now: remove it from ${PENDING_FILE}` });
+      } else waiting.push({ file: rel, count: findings.length });
+      continue;
+    }
+    for (const v of findings) violations.push({ file: rel, ...v });
   }
-  return { files: files.length, total, violations };
+  for (const rel of Object.keys(pending)) {
+    if (!seenPending.has(rel)) violations.push({ file: PENDING_FILE, line: 1, ref: rel, why: 'listed as pending but not found under .github' });
+  }
+  return { files: files.length, total, violations, waiting };
 }
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -120,5 +151,9 @@ if (isMain) {
     );
     process.exit(1);
   }
-  console.log(`OK: ${result.total} action reference(s) in ${result.files} file(s), all pinned to a commit SHA.`);
+  for (const w of result.waiting) console.log(`pending (${PENDING_FILE}): ${w.file} has ${w.count} unpinned reference(s)`);
+  console.log(
+    `OK: ${result.total} action reference(s) in ${result.files} file(s), all pinned to a commit SHA` +
+      (result.waiting.length ? ` except ${result.waiting.length} listed pending file(s).` : '.')
+  );
 }

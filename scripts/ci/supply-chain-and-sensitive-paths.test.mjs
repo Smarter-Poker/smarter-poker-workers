@@ -47,11 +47,34 @@ test('a mutable tag, a branch or an unnamed SHA is refused; a pinned SHA with it
   assert.deepEqual(findings.map((f) => f.line), [2]);
 });
 
+test('a file listed as pending may wait, and the list only shrinks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pins-'));
+  const wf = join(dir, '.github', 'workflows');
+  execFileSync('mkdir', ['-p', wf]);
+  writeFileSync(join(wf, 'owned-elsewhere.yml'), 'steps:\n  - uses: actions/checkout@v4\n');
+  writeFileSync(join(wf, 'mine.yml'), `steps:\n  - uses: actions/checkout@${SHA} # v4.4.0\n`);
+  const pendingPath = join(dir, '.github', 'actions-pin-pending.json');
+  const setPending = (files) => writeFileSync(pendingPath, JSON.stringify({ files }));
+  setPending({ '.github/workflows/owned-elsewhere.yml': 'the release custodian owns it' });
+  let r = pins.scanRepo(dir);
+  assert.deepEqual(r.violations, []);
+  assert.deepEqual(r.waiting.map((w) => w.file), ['.github/workflows/owned-elsewhere.yml']);
+  setPending({ '.github/workflows/mine.yml': 'stale entry' });
+  r = pins.scanRepo(dir);
+  assert.ok(r.violations.some((v) => v.file === '.github/workflows/mine.yml' && /remove it/.test(v.why)));
+  assert.ok(r.violations.some((v) => v.file === '.github/workflows/owned-elsewhere.yml'));
+  setPending({ '.github/workflows/gone.yml': 'deleted file' });
+  r = pins.scanRepo(dir);
+  assert.ok(r.violations.some((v) => v.ref === '.github/workflows/gone.yml'));
+});
+
 test('every action in this repository is pinned to a commit SHA', () => {
   const r = pins.scanRepo(ROOT);
   assert.ok(!r.unknown, r.unknown);
   assert.ok(r.total > 0, 'found no action references at all');
   assert.deepEqual(r.violations, [], JSON.stringify(r.violations.slice(0, 10), null, 2));
+  const pendingNow = pins.readPending(ROOT);
+  for (const [file, why] of Object.entries(pendingNow)) assert.ok(String(why).length >= 20, `${file}: say why it waits`);
 });
 
 const opts = (lockPath = join(ROOT, 'package-lock.json')) => ({
