@@ -20,6 +20,7 @@
 
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve, relative, isAbsolute, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 
 export function checkLock(lock, { lockPath, repoRoot, allowedHosts }) {
@@ -81,7 +82,7 @@ export function checkLock(lock, { lockPath, repoRoot, allowedHosts }) {
   return problems;
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname);
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const args = process.argv.slice(2);
   const allowedHosts = [];
