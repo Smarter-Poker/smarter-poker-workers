@@ -45,6 +45,7 @@ import type { Context } from 'hono';
 import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
 import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
+import { publicFetch } from '../lib/publicUrl.js';
 
 const CONFIG = {
   MAX_ARTICLES_PER_SOURCE: 5,
@@ -208,9 +209,8 @@ async function fetchWithUA(
     CONFIG.REQUEST_TIMEOUT + extraTimeoutMs,
   );
   try {
-    const response = await fetch(url, {
+    const response = await publicFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
       headers: {
         'User-Agent': ua,
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',

@@ -15,6 +15,7 @@
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
+import { publicFetch } from '../lib/publicUrl.js';
 
 interface Source {
   name: string;
@@ -88,7 +89,7 @@ async function checkSource(
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch(url, { headers: HEADERS, signal: controller.signal });
+    const res = await publicFetch(url, { headers: HEADERS, signal: controller.signal });
     if (res.status !== 200) {
       return { ok: false, status: res.status };
     }

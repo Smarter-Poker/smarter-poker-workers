@@ -6,6 +6,12 @@ const db = vi.hoisted(() => ({
   updates: [] as Array<{ id: string; patch: Record<string, unknown> }>,
 }));
 
+// The scrapers resolve every host before fetching it (src/lib/publicUrl.ts).
+// Tests stay offline: every name resolves to a public documentation address.
+vi.mock('node:dns/promises', () => ({
+  lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+}));
+
 vi.mock('../lib/supabase.js', () => ({
   getSupabase: () => ({
     from: () => {

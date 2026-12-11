@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { getSupabase } from './supabase.js';
+import { isPrivateAddress } from './publicUrl.js';
 
 export const NEWS_MIRROR_BUCKET = 'images';
 export const NEWS_MIRROR_PREFIX = 'news-mirror';
@@ -42,23 +43,6 @@ export function sniffImage(bytes: Uint8Array): Kind | null {
   if (b.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return { ext: 'webp', contentType: 'image/webp' };
   if (b.length >= 12 && ascii(4, 8) === 'ftyp' && /^(avif|avis)$/.test(ascii(8, 12))) return { ext: 'avif', contentType: 'image/avif' };
   return null;
-}
-
-function isPrivateAddress(address: string): boolean {
-  const v = isIP(address);
-  if (v === 4) {
-    const [a = 0, b = 0] = address.split('.').map(Number);
-    return a === 0 || a === 10 || a === 127 || (a === 100 && b >= 64 && b <= 127)
-      || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168) || a >= 224;
-  }
-  if (v === 6) {
-    const s = address.toLowerCase();
-    if (s.startsWith('::ffff:')) return isPrivateAddress(s.slice(7));
-    return s === '::' || s === '::1' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe8')
-      || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb') || s.startsWith('ff');
-  }
-  return true;
 }
 
 /** True for an https URL on a named public host, with no port or credentials. */

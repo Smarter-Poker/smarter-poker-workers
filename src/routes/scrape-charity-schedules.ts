@@ -27,6 +27,7 @@
 import type { Context } from 'hono';
 import { createHash, randomUUID } from 'node:crypto';
 import { getSupabase } from '../lib/supabase.js';
+import { publicFetch } from '../lib/publicUrl.js';
 
 const RESCRAPE_INTERVAL_DAYS = 3;
 const RATE_LIMIT_MS = 1500;
@@ -136,9 +137,8 @@ async function fetchWithRetry(url: string, attempt = 0): Promise<FetchResult> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
+    const res = await publicFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
