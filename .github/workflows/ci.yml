@@ -12,6 +12,8 @@ concurrency:
 
 permissions:
   contents: read
+  # sensitive-paths-reviewed re-reads the pull request body (2026-12-11).
+  pull-requests: read
 
 jobs:
   checks:
@@ -20,12 +22,39 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # sensitive-paths-reviewed diffs the pull request against its base.
+          fetch-depth: 0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20.x'
+
+      # SUPPLY CHAIN AND SENSITIVE-PATH GUARDRAILS (2026-12-11). Dependency-free,
+      # so they sit before any install. Every `uses:` must be a full commit SHA
+      # with its release in a trailing comment (a moved tag cannot run here);
+      # every lockfile entry must come from https://registry.npmjs.org with a
+      # sha512 hash or from inside this repository; and a pull request that
+      # touches a path in .github/CODEOWNERS must carry a filled
+      # "Security review:" section in its body. Exit 2 means "could not tell"
+      # and fails the step like a violation (CLAUDE.md 10.86).
+      - name: Every action is pinned to a commit SHA and every lockfile entry is sound
+        run: |
+          node scripts/ci/check-actions-pinned.mjs
+          node scripts/ci/check-lockfile-integrity.mjs
+          node --test scripts/ci/supply-chain-and-sensitive-paths.test.mjs
+
+      - name: sensitive-paths-reviewed
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/ci/check-sensitive-paths-reviewed.mjs
 
       - name: Install deps
         run: npm install --no-audit --no-fund --legacy-peer-deps
