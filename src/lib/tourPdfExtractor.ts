@@ -17,6 +17,7 @@
 import https from 'node:https';
 import http from 'node:http';
 import type { IncomingMessage, RequestOptions } from 'node:http';
+import { assertPublicUrl } from './publicUrl.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -104,8 +105,10 @@ export function findPdfLinks(html: string | null | undefined, baseUrl: string): 
 
 // ─── Binary download ─────────────────────────────────────────────────────────
 
-function downloadBinary(url: string, redirects = 0): Promise<Buffer> {
-  if (redirects > 5) return Promise.reject(new Error('Too many redirects'));
+async function downloadBinary(url: string, redirects = 0): Promise<Buffer> {
+  if (redirects > 5) throw new Error('Too many redirects');
+  // PDF links come from scraped tour pages: every hop must be public.
+  await assertPublicUrl(url);
 
   return new Promise<Buffer>((resolve, reject) => {
     const protocol: typeof https | typeof http = url.startsWith('https') ? https : http;

@@ -23,6 +23,7 @@ import {
 import { fetchAndExtract, fetchHtml, type HtmlEvent } from '../lib/tourHtmlExtractor.js';
 import { OperationalAlertDeliveryError } from '../lib/operationalAlerts.js';
 import { evaluateAndAlert, alertScraperCritical, type ScraperStats } from '../lib/scraperAlerts.js';
+import { publicFetch } from '../lib/publicUrl.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const RATE_LIMIT_MS = 5_000;
@@ -75,14 +76,13 @@ async function loadSources(): Promise<Record<string, unknown> | null> {
 async function fetchWithRetry(url: string, retries = MAX_RETRIES, attempt = 0): Promise<string> {
   const backoff = Math.pow(2, attempt) * 1_000;
   try {
-    const res = await fetch(url, {
+    const res = await publicFetch(url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,*/*',
         'Accept-Language': 'en-US,en;q=0.9',
       },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      redirect: 'follow',
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.text();

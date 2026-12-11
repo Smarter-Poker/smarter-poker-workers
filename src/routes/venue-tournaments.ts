@@ -26,6 +26,7 @@
 import type { Context } from 'hono';
 import { createHash, randomUUID } from 'node:crypto';
 import { getSupabase } from '../lib/supabase.js';
+import { publicFetch } from '../lib/publicUrl.js';
 
 const RATE_LIMIT_MS = 2000;
 const FETCH_TIMEOUT_MS = 20000;
@@ -193,9 +194,8 @@ async function fetchUrl(url: string, retries = 3): Promise<string> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch(url, {
+    const response = await publicFetch(url, {
       signal: controller.signal,
-      redirect: 'follow',
       headers: BROWSER_HEADERS,
     });
     clearTimeout(timeout);

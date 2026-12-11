@@ -1,4 +1,16 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
+
+/**
+ * Constant-time comparison of a presented bearer token with the secret. Both
+ * sides are hashed first so the comparison length never depends on the
+ * caller's input and `!==` cannot leak how many leading characters matched.
+ */
+export function secretMatches(presented: string, expected: string): boolean {
+  const a = createHash('sha256').update(presented, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b) && presented.length === expected.length;
+}
 
 /**
  * requireCronSecret — rejects any request without a matching
@@ -15,8 +27,8 @@ export const requireCronSecret: MiddlewareHandler = async (c, next) => {
     return c.json({ error: 'server misconfigured' }, 500);
   }
   const auth = c.req.header('Authorization') ?? '';
-  const [scheme, token] = auth.split(' ');
-  if (scheme !== 'Bearer' || token !== expected) {
+  const [scheme, token, extra] = auth.split(' ');
+  if (scheme !== 'Bearer' || extra !== undefined || !secretMatches(token ?? '', expected)) {
     return c.json({ error: 'unauthorized' }, 401);
   }
   await next();

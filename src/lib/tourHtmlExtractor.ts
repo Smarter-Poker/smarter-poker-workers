@@ -15,6 +15,7 @@ const LLM_MODEL = 'grok-3-mini';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 import { getOptionalGrokApiKey } from './grok.js';
+import { assertPublicUrl } from './publicUrl.js';
 
 export interface HtmlEvent {
   event_number: number | null;
@@ -41,8 +42,10 @@ export interface HtmlExtractResult {
 }
 
 // ─── HTTP Fetch ───────────────────────────────────────────────────────────────
-export function fetchHtml(url: string, redirects = 0): Promise<string> {
-  if (redirects > 5) return Promise.reject(new Error('Too many redirects'));
+export async function fetchHtml(url: string, redirects = 0): Promise<string> {
+  if (redirects > 5) throw new Error('Too many redirects');
+  // Tour source URLs and their redirects must stay on the public internet.
+  await assertPublicUrl(url);
   return new Promise<string>((resolve, reject) => {
     const protocol: typeof https | typeof http = url.startsWith('https') ? https : http;
     const req = protocol.get(url, {
