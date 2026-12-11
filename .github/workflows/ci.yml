@@ -45,6 +45,7 @@ jobs:
           node scripts/ci/check-actions-pinned.mjs
           node scripts/ci/check-lockfile-integrity.mjs
           node --test scripts/ci/supply-chain-and-sensitive-paths.test.mjs
+          node --test scripts/ci/independent-security-review.test.mjs
 
       - name: sensitive-paths-reviewed
         if: github.event_name == 'pull_request'

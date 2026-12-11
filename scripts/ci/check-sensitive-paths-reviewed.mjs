@@ -13,19 +13,39 @@
 // It cannot judge the review. It makes the author write one, in the record
 // every later reader sees, and it says which sensitive paths were touched.
 //
+// INDEPENDENT REVIEW (2026-12-11, second step). For the money, sign-in, roles,
+// workflow and guardrail entries (and migrations whose change touches those)
+// the body section is not enough: a different agent session must also record
+// "Independent security review: ACCEPT <head sha> - session <id>" in a pull
+// request comment, on the exact current head. Rules, modes and the emergency
+// path: scripts/ci/independent-security-review.mjs.
+//
 // Exit codes (CLAUDE.md 10.86): 0 pass or not applicable, 1 review missing,
 // 2 could not tell (no CODEOWNERS, no diff, no body).
 //
-// In CI (pull_request): PR_BASE_SHA, PR_HEAD_SHA, PR_NUMBER, GITHUB_REPOSITORY,
-// GITHUB_TOKEN (to re-read the body, so editing the body and re-running the job
-// is enough) and PR_BODY (the event's copy, used if the re-read fails).
-// Locally / in tests: --files <file with one path per line> --body <file>.
+// In CI (pull_request): the base and head SHAs, the number and the event's copy
+// of the body are read from the event file the runner writes (GITHUB_EVENT_PATH),
+// not from workflow expressions: a required job may not read
+// github.event.pull_request.* in an expression, because it is empty on a
+// merge_group event.
+// PR_BASE_SHA, PR_HEAD_SHA, PR_NUMBER and PR_BODY override the file when set.
+// GITHUB_REPOSITORY and GITHUB_TOKEN re-read the live body, so editing the body
+// and re-running the job is enough; the event's copy is used if that fails.
+// Locally / in tests: --files <file with one path per line> --body <file>
+// [--evidence <json {head, comments, messages, contents}>].
 // Any event other than pull_request passes: the pull request already ran it.
 
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  parseRegisterModes,
+  filesNeedingIndependentReview,
+  authorSessions,
+  evaluateIndependentReview,
+  fetchPullRequestEvidence,
+} from './independent-security-review.mjs';
 
 export const MIN_REVIEW_CHARS = 40;
 
@@ -119,8 +139,31 @@ export function evaluate({ files, body, codeowners }) {
   return r.ok ? { verdict: 'pass', hits, why: 'security review present' } : { verdict: 'fail', hits, why: r.why };
 }
 
-async function readBody() {
-  const { GITHUB_TOKEN, GITHUB_REPOSITORY, PR_NUMBER, PR_BODY } = process.env;
+/** The pull request as the runner recorded it for this event, or {} when there is none. */
+export function pullRequestFromEvent(env = process.env) {
+  try {
+    const pr = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8')).pull_request;
+    return pr && typeof pr === 'object' ? pr : {};
+  } catch {
+    return {};
+  }
+}
+
+/** What the check needs to know about the pull request: explicit env first, then the event file. */
+export function pullRequestContext(env = process.env) {
+  const pr = pullRequestFromEvent(env);
+  const pick = (fromEnv, fromEvent) => (fromEnv !== undefined && fromEnv !== '' ? fromEnv : fromEvent);
+  return {
+    base: pick(env.PR_BASE_SHA, pr.base?.sha),
+    head: pick(env.PR_HEAD_SHA, pr.head?.sha),
+    number: pick(env.PR_NUMBER, pr.number === undefined ? undefined : String(pr.number)),
+    // An empty body is a real answer (no review written), so only "absent" falls through.
+    body: env.PR_BODY !== undefined ? env.PR_BODY : pr.body === null ? '' : pr.body,
+  };
+}
+
+async function readBody({ number: PR_NUMBER, body: PR_BODY }) {
+  const { GITHUB_TOKEN, GITHUB_REPOSITORY } = process.env;
   if (GITHUB_TOKEN && GITHUB_REPOSITORY && /^\d+$/.test(PR_NUMBER || '')) {
     try {
       const res = await fetch(`https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}`, {
@@ -151,6 +194,24 @@ function changedFiles(base, head) {
   return [...files];
 }
 
+/** The text a pull request adds to one file (its "+" lines), or null when git cannot say. */
+function addedText(base, head, file) {
+  try {
+    const out = execFileSync('git', ['diff', '--no-renames', '-U0', `${base}...${head}`, '--', file], {
+      encoding: 'utf8',
+      maxBuffer: 1 << 28,
+    });
+    const added = out
+      .split('\n')
+      .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+      .map((l) => l.slice(1));
+    // A pure deletion adds nothing; deleting a sensitive migration still needs the review.
+    return added.length ? added.join('\n') : null;
+  } catch {
+    return null;
+  }
+}
+
 const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const args = process.argv.slice(2);
@@ -176,13 +237,14 @@ if (isMain) {
       files = readFileSync(opt('--files'), 'utf8').split('\n').map((s) => s.trim()).filter(Boolean);
       body = opt('--body') ? readFileSync(opt('--body'), 'utf8') : '';
     } else {
-      const { PR_BASE_SHA, PR_HEAD_SHA } = process.env;
+      const ctx = pullRequestContext();
+      const { base: PR_BASE_SHA, head: PR_HEAD_SHA } = ctx;
       if (!/^[0-9a-f]{40}$/.test(PR_BASE_SHA || '') || !/^[0-9a-f]{40}$/.test(PR_HEAD_SHA || '')) {
-        console.error('UNKNOWN: PR_BASE_SHA / PR_HEAD_SHA are not commit SHAs');
+        console.error('UNKNOWN: the pull request base / head are not commit SHAs (PR_BASE_SHA, PR_HEAD_SHA or the event file)');
         process.exit(2);
       }
       files = changedFiles(PR_BASE_SHA, PR_HEAD_SHA);
-      const b = await readBody();
+      const b = await readBody(ctx);
       if (!b) {
         console.error('UNKNOWN: could not read the pull request body');
         process.exit(2);
@@ -194,13 +256,73 @@ if (isMain) {
     console.error(`UNKNOWN: ${err.message}`);
     process.exit(2);
   }
-  const r = evaluate({ files, body, codeowners: readFileSync(codeownersPath, 'utf8') });
+  const codeowners = readFileSync(codeownersPath, 'utf8');
+  const r = evaluate({ files, body, codeowners });
   if (r.verdict === 'unknown') {
     console.error(`UNKNOWN: ${r.why}`);
     process.exit(2);
   }
   for (const h of r.hits || []) console.log(`sensitive: ${h.file}  (CODEOWNERS ${h.pattern})`);
-  if (r.verdict === 'fail') {
+
+  // Second step: an independent review for the money / sign-in / roles entries.
+  const register = parseRegisterModes(codeowners, patternToRegExp);
+  const touched = (r.hits || []).map((h) => h.file);
+  let ir = null;
+  let needing = [];
+  try {
+    if (local) {
+      const ev = opt('--evidence') ? JSON.parse(readFileSync(opt('--evidence'), 'utf8')) : {};
+      const contents = ev.contents || {};
+      needing = filesNeedingIndependentReview(touched, register, (f) =>
+        Object.prototype.hasOwnProperty.call(contents, f) ? contents[f] : null
+      );
+      if (needing.length) {
+        ir = evaluateIndependentReview({ headSha: ev.head, sessions: authorSessions(ev.messages), comments: ev.comments });
+      }
+    } else {
+      const ctx = pullRequestContext();
+      needing = filesNeedingIndependentReview(touched, register, (f) => addedText(ctx.base, ctx.head, f));
+      if (needing.length) {
+        const { GITHUB_TOKEN, GITHUB_REPOSITORY } = process.env;
+        if (!GITHUB_REPOSITORY || !/^\d+$/.test(ctx.number || '')) {
+          console.error('UNKNOWN: an independent review is needed but GITHUB_REPOSITORY / the pull request number are missing');
+          process.exit(2);
+        }
+        const evidence = await fetchPullRequestEvidence({ repository: GITHUB_REPOSITORY, number: ctx.number, token: GITHUB_TOKEN });
+        ir = evaluateIndependentReview({
+          headSha: ctx.head,
+          sessions: authorSessions(evidence.messages),
+          comments: evidence.comments,
+        });
+      }
+    }
+  } catch (err) {
+    console.error(`UNKNOWN: could not read the independent review evidence (${err.message})`);
+    process.exit(2);
+  }
+  for (const n of needing) console.log(`independent review needed: ${n.file}  (${n.why})`);
+  for (const n of ir?.notes || []) console.log(`note: ${n}`);
+  if (ir?.emergency) {
+    const e = ir.emergency;
+    const record = `EMERGENCY SECURITY REVIEW OVERRIDE used by ${e.who} at ${e.at} on head ${e.sha}: ${e.reason} (${e.url})`;
+    console.log(`::warning::${record}`);
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      try {
+        writeFileSync(
+          process.env.GITHUB_STEP_SUMMARY,
+          `### Emergency security review override\n\n${record}\n\nAn independent review is still owed on this pull request after the outage.\n`,
+          { flag: 'a' }
+        );
+      } catch {
+        /* the log line above is the record */
+      }
+    }
+  }
+
+  const failures = [];
+  if (r.verdict === 'fail') failures.push('body');
+  if (ir && ir.verdict === 'fail') failures.push('independent');
+  if (failures.includes('body')) {
     console.error(
       `::error::sensitive-paths-reviewed: ${r.why}.\n` +
         'This pull request touches the sensitive paths listed above. Add to its body:\n\n' +
@@ -209,7 +331,21 @@ if (isMain) {
         'policies or guards apply, and which test proves the refusal.\n\n' +
         'Then re-run this job (editing the body is enough; it re-reads it).'
     );
-    process.exit(1);
   }
-  console.log(`sensitive-paths-reviewed: ${r.why} (${(r.hits || []).length} sensitive file(s))`);
+  if (failures.includes('independent')) {
+    console.error(
+      `::error::sensitive-paths-reviewed: ${ir.why}.\n` +
+        'The files marked "independent review needed" above need a review by a DIFFERENT agent session\n' +
+        'than the one that wrote these commits. That session posts a pull request comment:\n\n' +
+        '  Independent security review: ACCEPT <current head SHA> - session <its session id>\n\n' +
+        'Every push needs a fresh review of the new head. Then re-run this job.\n' +
+        'Active outage only: "Emergency security review override: <head SHA> - <reason>" (recorded).\n' +
+        'Rules: scripts/ci/independent-security-review.mjs.'
+    );
+  }
+  if (failures.length) process.exit(1);
+  console.log(
+    `sensitive-paths-reviewed: ${r.why} (${(r.hits || []).length} sensitive file(s))` +
+      (ir ? `; ${ir.why} (${needing.length} file(s) needing independent review)` : '')
+  );
 }

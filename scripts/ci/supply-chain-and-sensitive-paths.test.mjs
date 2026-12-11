@@ -161,9 +161,12 @@ test('a pull request touching a sensitive path needs a filled Security review se
     'pass'
   );
   assert.equal(review.evaluate({ files, body: filled, codeowners: '*\n' }).verdict, 'unknown');
-  // The CLI, end to end.
+  // The CLI, end to end, on a body-only entry (a lockfile). A workflow or other
+  // "required" entry also needs an independent review since 2026-12-11, so a
+  // filled body alone now fails there (independent-security-review.test.mjs).
   const dir = mkdtempSync(join(tmpdir(), 'spr-'));
-  writeFileSync(join(dir, 'files'), files.join('\n'));
+  writeFileSync(join(dir, 'files'), ['package-lock.json', 'README.md'].join('\n'));
+  writeFileSync(join(dir, 'workflow'), files.join('\n'));
   writeFileSync(join(dir, 'empty'), '');
   writeFileSync(join(dir, 'filled'), filled);
   const run = (b) =>
@@ -173,6 +176,12 @@ test('a pull request touching a sensitive path needs a filled Security review se
     }).status;
   assert.equal(run('empty'), 1);
   assert.equal(run('filled'), 0);
+  const workflowRun = spawnSync(
+    process.execPath,
+    [ci('check-sensitive-paths-reviewed.mjs'), '--files', join(dir, 'workflow'), '--body', join(dir, 'filled')],
+    { cwd: ROOT, encoding: 'utf8' }
+  );
+  assert.equal(workflowRun.status, 1, 'a workflow change needs the independent review as well as the body');
 });
 
 test(`the required job ${JOB} runs all three checks`, () => {
