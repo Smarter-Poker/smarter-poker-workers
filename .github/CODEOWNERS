@@ -1,0 +1,38 @@
+# smarter-poker-workers CODEOWNERS - the sensitive-path register (2026-12-11).
+#
+# NO OWNERS ARE ASSIGNED, deliberately, the same as World Hub and Club Arena
+# (2026-11-11): automatic review requests emailed the owner on every pull
+# request. An owner may be added where a real review requirement exists.
+#
+# Every path below is a sensitive path for
+# scripts/ci/check-sensitive-paths-reviewed.mjs (step "sensitive-paths-reviewed"
+# in the `checks` job of ci.yml): a pull request that touches one must carry a
+# filled "Security review:" section in its body naming what was checked.
+# scripts/ci/supply-chain-and-sensitive-paths.test.mjs keeps every entry
+# pointing at something that exists.
+
+# Auth: the cron-secret gate every route sits behind, and the service-role client.
+/src/middleware/
+/src/lib/supabase.ts
+/src/lib/envHygiene.ts
+/src/index.ts
+
+# Money: settlement, rakeback, stipends, ledger reconciliation, chip supply.
+/src/routes/auto-settlement.ts
+/src/routes/auto-settlement-distribute.ts
+/src/routes/rakeback-period-settle.ts
+/src/routes/union-rakeback.ts
+/src/routes/vip-diamond-stipend.ts
+/src/routes/ledger-reconcile.ts
+/src/routes/chip-supply-snapshot.ts
+
+# Deployment and image.
+/Dockerfile
+/docker-compose.yml
+
+# Supply chain and these guardrails: workflows, the lockfile, this register.
+/.github/
+/package-lock.json
+/scripts/ci/check-actions-pinned.mjs
+/scripts/ci/check-lockfile-integrity.mjs
+/scripts/ci/check-sensitive-paths-reviewed.mjs
