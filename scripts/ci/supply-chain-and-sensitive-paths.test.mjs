@@ -113,7 +113,7 @@ test('CODEOWNERS patterns match the paths they name, and every entry still exist
   const patterns = review.parseCodeowners(CODEOWNERS);
   assert.ok(patterns.length >= 5, 'the register is empty');
   assert.ok(!patterns.some((p) => p.pattern === '*'), 'a catch-all is not a register entry');
-  const tracked = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8' }).split('\n').filter(Boolean);
+  const tracked = execFileSync('git', ['ls-files'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 1 << 28 }).split('\n').filter(Boolean);
   const stale = patterns.filter((p) => !tracked.some((f) => p.re.test(f)) && !existsSync(join(ROOT, p.pattern)));
   assert.deepEqual(stale.map((p) => p.pattern), [], 'CODEOWNERS names paths that no longer exist');
 });

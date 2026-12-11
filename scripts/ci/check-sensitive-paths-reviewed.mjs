@@ -139,7 +139,7 @@ async function readBody() {
 }
 
 function changedFiles(base, head) {
-  const out = execFileSync('git', ['diff', '--name-status', '-M', `${base}...${head}`], { encoding: 'utf8' });
+  const out = execFileSync('git', ['diff', '--name-status', '-M', `${base}...${head}`], { encoding: 'utf8', maxBuffer: 1 << 28 });
   const files = new Set();
   for (const line of out.split('\n').filter(Boolean)) {
     const parts = line.split('\t');
