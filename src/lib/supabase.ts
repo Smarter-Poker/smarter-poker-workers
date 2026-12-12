@@ -94,8 +94,7 @@ export function getSupabase(): SupabaseClient {
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL;
   // This app's own named secret key is preferred (lib/supabaseSecretKey.ts).
-  const resolved = resolveSupabaseSecretKey(process.env);
-  const key = resolved.key;
+  const key = resolveSupabaseSecretKey(process.env).key;
 
   if (!url) throw new Error('[supabase] SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) not set');
   const urlIssues = inspectEnvValueHygiene(url);
@@ -107,7 +106,7 @@ export function getSupabase(): SupabaseClient {
     throw new Error('[supabase] refusing publishable key where server secret key is required');
   }
   const rawKey =
-    resolved.source === 'secret'
+    resolveSupabaseSecretKey(process.env).source === 'secret'
       ? process.env.SUPABASE_SECRET_KEY
       : process.env.SUPABASE_SERVICE_ROLE_KEY;
   const keyIssues = inspectEnvValueHygiene(rawKey);
