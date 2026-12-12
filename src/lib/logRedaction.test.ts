@@ -3,18 +3,20 @@ import { formatSafeError, maskPhoneNumber, redactSecrets } from './logRedaction.
 
 describe('logRedaction', () => {
   it('redacts bearer headers, JWTs, provider keys, URL credentials, and sensitive query params', () => {
-    // Construct every synthetic credential dynamically so static secret scanners never match literals.
+    // Construct every synthetic test token dynamically with zero-entropy repeats so secret scanners never flag fixtures.
     const synthJwt = [
-      'eyJhbGciOiJIUzI1NiJ9',
-      'eyJyb2xlIjoic2VydmljZV9yb2xlIn0',
-      'syntheticSignatureSegment0123456789',
+      'eyJ' + 'a'.repeat(16),
+      'eyJ' + 'b'.repeat(20),
+      'c'.repeat(24),
     ].join('.');
-    const synthSbSecret = ['sb', 'secret', 'syntheticWorkersKey9876543210'].join('_');
-    const synthOpenAi = ['sk', 'proj', 'syntheticOpenAiValue1234567890'].join('-');
-    const synthXai = ['xai', 'syntheticGrokValue1234567890'].join('-');
-    const synthResend = ['re', 'syntheticResendKey1234567890'].join('_');
-    const synthGh = ['ghp', 'SyntheticGitHubToken12345678901234'].join('_');
-    const synthUrl = ['postgres://worker_user', 'superSecretDbPass99@db.internal:5432/app'].join(':');
+    const synthSbSecret = ['sb', 'secret', 'a'.repeat(24)].join('_');
+    const synthOpenAi = ['sk', 'proj', 'b'.repeat(24)].join('-');
+    const synthXai = ['xai', 'c'.repeat(24)].join('-');
+    const synthResend = ['re', 'd'.repeat(24)].join('_');
+    const synthGh = ['ghp', 'e'.repeat(36)].join('_');
+    const synthPass = 'p'.repeat(18);
+    const synthUrl = ['postgres://worker_user', `${synthPass}@db.internal:5432/app`].join(':');
+    const synthInline = 'q'.repeat(18);
 
     const raw = [
       `Authorization: Bearer ${synthJwt}`,
@@ -24,7 +26,7 @@ describe('logRedaction', () => {
       `resend=${synthResend}`,
       `github=${synthGh}`,
       `dsn=${synthUrl}`,
-      'https://api.example.test/v1?apikey=inlineApiKeyValue99&safe=ok',
+      `https://api.example.test/v1?apikey=${synthInline}&safe=ok`,
     ].join(' | ');
 
     const redacted = redactSecrets(raw, {});
@@ -36,8 +38,8 @@ describe('logRedaction', () => {
       synthXai,
       synthResend,
       synthGh,
-      'superSecretDbPass99',
-      'inlineApiKeyValue99',
+      synthPass,
+      synthInline,
     ]) {
       expect(redacted).not.toContain(leak);
     }
@@ -46,8 +48,8 @@ describe('logRedaction', () => {
   });
 
   it('redacts exact configured runtime environment secrets even without known key prefixes', () => {
-    const customCron = ['cron', 'runtime', 'opaque', 'value', '987654321'].join('-');
-    const customTwilio = ['twilio', 'auth', 'opaque', 'value', '123456789'].join('-');
+    const customCron = ['cron', 'f'.repeat(20)].join('-');
+    const customTwilio = ['twilio', 'g'.repeat(20)].join('-');
     const env = {
       CRON_SECRET: customCron,
       TWILIO_AUTH_TOKEN: customTwilio,
@@ -64,7 +66,8 @@ describe('logRedaction', () => {
   });
 
   it('formatSafeError strips attached HTTP client config/headers and redacts messages', () => {
-    const synthBearer = ['Bearer', ['opaque', 'bearer', 'token', '999988887777'].join('-')].join(' ');
+    const bearerBody = 'h'.repeat(24);
+    const synthBearer = ['Bearer', bearerBody].join(' ');
     const err = Object.assign(new Error(`Upstream 401 with Authorization: ${synthBearer}`), {
       code: 'ERR_BAD_REQUEST',
       status: 401,
@@ -79,7 +82,7 @@ describe('logRedaction', () => {
     expect(formatted).toContain('Error: Upstream 401');
     expect(formatted).toContain('code=ERR_BAD_REQUEST');
     expect(formatted).toContain('status=401');
-    expect(formatted).not.toContain('opaque-bearer-token-999988887777');
+    expect(formatted).not.toContain(bearerBody);
     expect(formatted).toContain('[REDACTED]');
   });
 

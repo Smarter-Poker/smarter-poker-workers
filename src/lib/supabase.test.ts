@@ -83,11 +83,11 @@ describe('getSupabase fail-closed env validation', () => {
     delete process.env.NEXT_PUBLIC_SUPABASE_URL;
     delete process.env.SUPABASE_SECRET_KEY;
     process.env.SUPABASE_URL = 'https://example.supabase.co';
-    const pubKey = ['sb', 'publishable', 'syntheticClientKey987654'].join('_');
+    const pubKey = ['sb', 'publishable', 'c'.repeat(24)].join('_');
     process.env.SUPABASE_SERVICE_ROLE_KEY = pubKey;
     expect(() => getSupabase()).toThrow(/refusing publishable key/);
 
-    process.env.SUPABASE_SERVICE_ROLE_KEY = ['clean', 'legacy', 'key', 'trailing'].join('-') + '\\n';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'k'.repeat(24) + '\\n';
     expect(() => getSupabase()).toThrow(/malformed \(trailing_escaped_newline\)/);
   });
 });

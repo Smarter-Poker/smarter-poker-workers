@@ -65,8 +65,8 @@ describe('envHygiene', () => {
   });
 
   it('validateRequiredProductionEnv fails closed on missing, weak, non-https, or publishable env without leaking values', () => {
-    const badPublishable = ['sb', 'publishable', 'syntheticPublicKey123456'].join('_');
-    const weakCron = 'weak99val';
+    const badPublishable = ['sb', 'publishable', 'a'.repeat(24)].join('_');
+    const weakCron = 'w'.repeat(8);
     const res = validateRequiredProductionEnv({
       NODE_ENV: 'production',
       CRON_SECRET: weakCron,
@@ -91,8 +91,8 @@ describe('envHygiene', () => {
     expect(() => assertProductionEnvReady({ NODE_ENV: 'production' })).toThrow(
       /Refusing production startup/,
     );
-    const validKey = ['sb', 'secret', 'syntheticWorkersProdKey123456'].join('_');
-    const validCron = ['prod', 'cron', 'secret', 'minimum', 'length', '2026'].join('-');
+    const validKey = ['sb', 'secret', 'b'.repeat(24)].join('_');
+    const validCron = 's'.repeat(24);
     expect(() =>
       assertProductionEnvReady({
         NODE_ENV: 'production',
