@@ -27,12 +27,25 @@
 /src/routes/chip-supply-snapshot.ts
 
 # Deployment and image.
+# INDEPENDENT REVIEW (2026-12-11). A line "# independent-review: <mode>" sets
+# what the entries below it need beyond the body "Security review:" section,
+# until the next such line: "required" (the default from the top of this file:
+# a review comment by a different agent session on the exact head SHA),
+# "content" (migrations: only when the change touches money, sign-in or roles)
+# or "body-only". Rules and the emergency path:
+# scripts/ci/independent-security-review.mjs.
+
+# independent-review: body-only
 /Dockerfile
 /docker-compose.yml
 
 # Supply chain and these guardrails: workflows, the lockfile, this register.
+# independent-review: required
 /.github/
+# independent-review: body-only
 /package-lock.json
+# independent-review: required
 /scripts/ci/check-actions-pinned.mjs
 /scripts/ci/check-lockfile-integrity.mjs
 /scripts/ci/check-sensitive-paths-reviewed.mjs
+/scripts/ci/independent-security-review.mjs
