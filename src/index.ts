@@ -114,6 +114,8 @@ app.use('/cron/*', requireCronSecret);
 // the underlying job.
 import { getSupabase as _getSupabaseForLog } from './lib/supabase.js';
 import { isCronExecutionRequest, readResultSummary } from './lib/cronResultSummary.js';
+import { assertProductionEnvReady } from './lib/envHygiene.js';
+import { formatSafeError, redactSecrets } from './lib/logRedaction.js';
 
 app.use('/cron/*', async (c, next) => {
   const jobName = new URL(c.req.url).pathname;
@@ -155,7 +157,7 @@ app.use('/cron/*', async (c, next) => {
     result = await readResultSummary(c.res);
   } catch (err) {
     resStatus = 'error';
-    errMsg = err instanceof Error ? err.message : String(err);
+    errMsg = formatSafeError(err);
     throw err;
   } finally {
     if (logRowId) {
@@ -172,14 +174,14 @@ app.use('/cron/*', async (c, next) => {
           status: resStatus,
           completed_at: new Date().toISOString(),
           duration_ms: Date.now() - t0,
-          error: errMsg,
+          error: errMsg ? redactSecrets(errMsg) : null,
           result,
         })
         .eq('id', logRowId)
         .then(({ error }) => {
-          if (error) console.warn('[cron-log] update failed:', error.message);
+          if (error) console.warn('[cron-log] update failed:', redactSecrets(error.message));
         }, (error: unknown) => {
-          console.warn('[cron-log] update rejected:', error);
+          console.warn('[cron-log] update rejected:', formatSafeError(error));
         });
       // Keep normal HTTP latency unchanged, but do not exit with this PATCH
       // in flight. The fetch itself is tracked until this promise is registered.
@@ -367,11 +369,12 @@ app.post('/cron/anti-cheat-chip-dump', antiCheatChipDump);
 
 // ─── Error boundary ─────────────────────────────────────────────────────────
 app.onError((err, c) => {
-  console.error('[workers] unhandled error:', err);
+  console.error('[workers] unhandled error:', formatSafeError(err));
   return c.json({ error: 'internal' }, 500);
 });
 
 // ─── Server start ───────────────────────────────────────────────────────────
+assertProductionEnvReady(process.env);
 const port = Number.parseInt(process.env.PORT ?? '8081', 10);
 const server = serve({
   fetch: (request, env) => workerDrain.fetch(() => app.fetch(request, env)),

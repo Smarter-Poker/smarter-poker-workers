@@ -1,5 +1,10 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { auditCriticalEnvHygiene, inspectEnvValueHygiene } from './envHygiene.js';
+import {
+  assertProductionEnvReady,
+  auditCriticalEnvHygiene,
+  inspectEnvValueHygiene,
+  validateRequiredProductionEnv,
+} from './envHygiene.js';
 import { getGrokApiKey, resetGrokClientForTest } from './grok.js';
 
 describe('envHygiene', () => {
@@ -57,5 +62,45 @@ describe('envHygiene', () => {
     expect(getGrokApiKey({ XAI_API_KEY: 'xai-cleanKey1234567890' })).toBe(
       'xai-cleanKey1234567890',
     );
+  });
+
+  it('validateRequiredProductionEnv fails closed on missing, weak, non-https, or publishable env without leaking values', () => {
+    const badPublishable = ['sb', 'publishable', 'syntheticPublicKey123456'].join('_');
+    const weakCron = 'weak99val';
+    const res = validateRequiredProductionEnv({
+      NODE_ENV: 'production',
+      CRON_SECRET: weakCron,
+      SUPABASE_URL: 'http://insecure.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: badPublishable,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.errors).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('CRON_SECRET is shorter than'),
+        expect.stringContaining('ALLOWED_CRON_IPS'),
+        expect.stringContaining('https://'),
+        expect.stringContaining('publishable key'),
+      ]),
+    );
+    expect(JSON.stringify(res)).not.toContain(badPublishable);
+    expect(JSON.stringify(res)).not.toContain(weakCron);
+  });
+
+  it('assertProductionEnvReady passes in dev and passes with clean production env, throws in production when invalid', () => {
+    expect(() => assertProductionEnvReady({ NODE_ENV: 'development' })).not.toThrow();
+    expect(() => assertProductionEnvReady({ NODE_ENV: 'production' })).toThrow(
+      /Refusing production startup/,
+    );
+    const validKey = ['sb', 'secret', 'syntheticWorkersProdKey123456'].join('_');
+    const validCron = ['prod', 'cron', 'secret', 'minimum', 'length', '2026'].join('-');
+    expect(() =>
+      assertProductionEnvReady({
+        NODE_ENV: 'production',
+        CRON_SECRET: validCron,
+        ALLOWED_CRON_IPS: '127.0.0.1,10.0.0.2',
+        SUPABASE_URL: 'https://example.supabase.co',
+        SUPABASE_SECRET_KEY: validKey,
+      }),
+    ).not.toThrow();
   });
 });
