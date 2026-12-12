@@ -12,7 +12,9 @@
  */
 
 import type { Context } from 'hono';
-import { createClient } from '@supabase/supabase-js';
+import { getSupabase } from '../lib/supabase.js';
+import { formatSafeError } from '../lib/logRedaction.js';
+import { secretMatches } from '../middleware/auth.js';
 import {
   extractPdfSchedule,
   isPdfUrl,
@@ -30,13 +32,6 @@ const RATE_LIMIT_MS = 5_000;
 const MAX_RETRIES = 3;
 const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_REGRESSION_LOSS = 0.30;
-
-// ─── Supabase ────────────────────────────────────────────────────────────────
-function getSupabase() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL ?? '';
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
-  return createClient(url, key);
-}
 
 function sleep(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
@@ -296,10 +291,18 @@ async function storeHtmlEvents(
 export async function tourScheduleScraperHandler(c: Context): Promise<Response> {
   const scraperName = 'tour-schedule-scraper';
   try {
-    // Auth
-    const authHeader = c.req.header('authorization');
-    if (process.env.NODE_ENV === 'production' && process.env.CRON_SECRET) {
-      if (authHeader !== `Bearer ${process.env.CRON_SECRET}`) return c.json({ error: 'Unauthorized' }, 401);
+    // Auth (fail closed in production; constant-time bearer comparison)
+    const authHeader = c.req.header('authorization') ?? '';
+    if (process.env.NODE_ENV === 'production') {
+      const expected = process.env.CRON_SECRET;
+      if (!expected) {
+        console.error('[tour-schedule-scraper] FATAL: CRON_SECRET not set in production');
+        return c.json({ error: 'Server misconfigured' }, 500);
+      }
+      const [scheme, token, extra] = authHeader.split(' ');
+      if (scheme !== 'Bearer' || extra !== undefined || !secretMatches(token ?? '', expected)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
     }
 
     const specificTour = c.req.query('tour');
@@ -436,15 +439,16 @@ export async function tourScheduleScraperHandler(c: Context): Promise<Response> 
     console.warn(`[TOUR SCRAPER] COMPLETE — ${Math.round((stats.duration_ms ?? 0) / 1000)}s, ${stats.tours_updated}/${stats.tours_scraped} updated, ${stats.total_events} events, ${stats.pdf_events_found} PDF events`);
     return c.json(stats);
   } catch (err) {
-    console.warn('[Tour Schedule Scraper FATAL]', err);
+    const safeMsg = formatSafeError(err);
+    console.warn('[Tour Schedule Scraper FATAL]', safeMsg);
     if (err instanceof OperationalAlertDeliveryError) {
-      return c.json({ success: false, error: err.message }, 503);
+      return c.json({ success: false, error: safeMsg }, 503);
     }
     try {
-      await alertScraperCritical(scraperName, `Unhandled crash: ${err instanceof Error ? err.message : String(err)}`, {});
+      await alertScraperCritical(scraperName, `Unhandled crash: ${safeMsg}`, {});
     } catch (deliveryError) {
-      return c.json({ success: false, error: deliveryError instanceof Error ? deliveryError.message : String(deliveryError) }, 503);
+      return c.json({ success: false, error: formatSafeError(deliveryError) }, 503);
     }
-    return c.json({ success: false, error: err instanceof Error ? err.message : 'Internal server error' }, 500);
+    return c.json({ success: false, error: safeMsg || 'Internal server error' }, 500);
   }
 }

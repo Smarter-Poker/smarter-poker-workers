@@ -1,4 +1,5 @@
 import type { ServerType } from '@hono/node-server';
+import { formatSafeError } from './logRedaction.js';
 
 // Jobs can outlive their client connection. Track their promises as well as
 // the HTTP server so a disconnected dispatcher cannot make a deploy lose work.
@@ -71,7 +72,7 @@ export function installWorkerShutdown(
           console.log('[workers] accepted jobs and completion records drained');
           process.exit(0);
         } catch (error) {
-          console.error('[workers] shutdown failed:', error);
+          console.error('[workers] shutdown failed:', formatSafeError(error));
           clearTimeout(deadline);
           process.exit(1);
         }

@@ -9,6 +9,7 @@
  */
 import twilio from 'twilio';
 import { inspectEnvValueHygiene } from './envHygiene.js';
+import { formatSafeError, maskPhoneNumber } from './logRedaction.js';
 import { getSupabase } from './supabase.js';
 
 type TwilioClient = ReturnType<typeof twilio>;
@@ -121,7 +122,7 @@ export async function sendSMS(
 ): Promise<SmsResult> {
   const { client, from, reason } = getClient();
   if (!client || !from) {
-    console.debug('[SMS MOCK]', to, body);
+    console.debug('[SMS MOCK]', maskPhoneNumber(to), `len=${body.length}`);
     return { success: false, reason: reason ?? 'Twilio not configured' };
   }
 
@@ -147,7 +148,7 @@ export async function sendSMS(
     });
     return { success: true, messageId: message.sid, status: message.status };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const msg = formatSafeError(err);
     console.warn('[twilio] SMS send error:', msg);
     return { success: false, reason: msg };
   }

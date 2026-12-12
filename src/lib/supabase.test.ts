@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { fetchWithTimeout } from './supabase.js';
+import { fetchWithTimeout, getSupabase, resetSupabaseForTest } from './supabase.js';
 
 describe('fetchWithTimeout signal composition (incident e1f466ec)', () => {
   const savedTimeout = process.env.SUPABASE_REQUEST_TIMEOUT_MS;
@@ -60,5 +60,34 @@ describe('fetchWithTimeout signal composition (incident e1f466ec)', () => {
     ).rejects.toThrow(
       'supabase request exceeded 25ms and was aborted: https://db.example.test/rest/v1/rpc/trivia_tournament_scheduler_tick',
     );
+  });
+});
+
+describe('getSupabase fail-closed env validation', () => {
+  const saved = {
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+    SUPABASE_SECRET_KEY: process.env.SUPABASE_SECRET_KEY,
+    SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+  };
+
+  afterEach(() => {
+    resetSupabaseForTest();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  it('refuses a publishable key or malformed server secret without leaking the key', () => {
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_SECRET_KEY;
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    const pubKey = ['sb', 'publishable', 'c'.repeat(24)].join('_');
+    process.env.SUPABASE_SERVICE_ROLE_KEY = pubKey;
+    expect(() => getSupabase()).toThrow(/refusing publishable key/);
+
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'k'.repeat(24) + '\\n';
+    expect(() => getSupabase()).toThrow(/malformed \(trailing_escaped_newline\)/);
   });
 });

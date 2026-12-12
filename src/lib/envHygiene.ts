@@ -31,18 +31,25 @@ export interface EnvHygieneReport {
   issues: EnvHygieneFinding[];
 }
 
+import { resolveSupabaseSecretKey } from './supabaseSecretKey.js';
+
 export const CRITICAL_ENV_KEYS = [
   'XAI_API_KEY',
+  'OPENAI_API_KEY',
   'CRON_SECRET',
   'SUPABASE_URL',
+  'SUPABASE_SECRET_KEY',
   'SUPABASE_SERVICE_ROLE_KEY',
   'TWILIO_ACCOUNT_SID',
   'TWILIO_AUTH_TOKEN',
   'TWILIO_PHONE_NUMBER',
   'RESEND_API_KEY',
+  'ONESIGNAL_REST_API_KEY',
   'POSTHOG_API_KEY',
   'DEPLOY_INTERNAL_SECRET',
 ] as const;
+
+export const MIN_PRODUCTION_CRON_SECRET_LENGTH = 16;
 
 export function inspectEnvValueHygiene(value: string | undefined): EnvHygieneIssue[] {
   if (value === undefined || value === '') return [];
@@ -81,4 +88,85 @@ export function auditCriticalEnvHygiene(
     ok: findings.length === 0,
     issues: findings,
   };
+}
+
+export interface ProductionEnvValidation {
+  ok: boolean;
+  errors: string[];
+}
+
+/**
+ * Fail-closed startup validation for production worker processes.
+ * Returns only env var names and structural issue codes — never any values.
+ */
+export function validateRequiredProductionEnv(
+  env: Record<string, string | undefined> = process.env,
+): ProductionEnvValidation {
+  const errors: string[] = [];
+
+  const cronSecret = env.CRON_SECRET;
+  if (!cronSecret) {
+    errors.push('CRON_SECRET is missing');
+  } else {
+    const cronIssues = inspectEnvValueHygiene(cronSecret);
+    if (cronIssues.length > 0) {
+      errors.push(`CRON_SECRET is malformed (${cronIssues.join(',')})`);
+    } else if (cronSecret.length < MIN_PRODUCTION_CRON_SECRET_LENGTH) {
+      errors.push(`CRON_SECRET is shorter than ${MIN_PRODUCTION_CRON_SECRET_LENGTH} characters`);
+    }
+  }
+
+  const allowedIps = (env.ALLOWED_CRON_IPS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (allowedIps.length === 0) {
+    errors.push('ALLOWED_CRON_IPS is missing or empty');
+  }
+
+  const supaUrl = env.NEXT_PUBLIC_SUPABASE_URL ?? env.SUPABASE_URL;
+  if (!supaUrl) {
+    errors.push('SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) is missing');
+  } else {
+    const urlIssues = inspectEnvValueHygiene(supaUrl);
+    if (urlIssues.length > 0) {
+      errors.push(`SUPABASE_URL is malformed (${urlIssues.join(',')})`);
+    } else if (!supaUrl.startsWith('https://')) {
+      errors.push('SUPABASE_URL must use https:// in production');
+    }
+  }
+
+  const resolvedKey = resolveSupabaseSecretKey(env);
+  if (!resolvedKey.key) {
+    errors.push('SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY is missing');
+  } else if (resolvedKey.key.startsWith('sb_publishable_')) {
+    errors.push('Supabase server key must not be a publishable key');
+  } else {
+    const rawKey =
+      resolvedKey.source === 'secret' ? env.SUPABASE_SECRET_KEY : env.SUPABASE_SERVICE_ROLE_KEY;
+    const keyIssues = inspectEnvValueHygiene(rawKey);
+    if (keyIssues.length > 0) {
+      errors.push(`Supabase server key is malformed (${keyIssues.join(',')})`);
+    }
+  }
+
+  const hygiene = auditCriticalEnvHygiene(env);
+  for (const finding of hygiene.issues) {
+    const summary = `${finding.name} is malformed (${finding.issues.join(',')})`;
+    if (!errors.includes(summary)) {
+      errors.push(summary);
+    }
+  }
+
+  return { ok: errors.length === 0, errors };
+}
+
+export function assertProductionEnvReady(
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (env.NODE_ENV !== 'production') return;
+  const result = validateRequiredProductionEnv(env);
+  if (!result.ok) {
+    throw new Error(`[env] Refusing production startup: ${result.errors.join('; ')}`);
+  }
 }

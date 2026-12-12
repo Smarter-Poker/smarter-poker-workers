@@ -5,6 +5,7 @@
  * loaded yet (e.g., during Docker boot).
  */
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { inspectEnvValueHygiene } from './envHygiene.js';
 import { resolveSupabaseSecretKey } from './supabaseSecretKey.js';
 
 let cached: SupabaseClient | null = null;
@@ -84,6 +85,10 @@ export async function fetchWithTimeout(
   }
 }
 
+export function resetSupabaseForTest(): void {
+  cached = null;
+}
+
 export function getSupabase(): SupabaseClient {
   if (cached) return cached;
 
@@ -92,7 +97,22 @@ export function getSupabase(): SupabaseClient {
   const key = resolveSupabaseSecretKey(process.env).key;
 
   if (!url) throw new Error('[supabase] SUPABASE_URL (or NEXT_PUBLIC_SUPABASE_URL) not set');
+  const urlIssues = inspectEnvValueHygiene(url);
+  if (urlIssues.length > 0) {
+    throw new Error(`[supabase] SUPABASE_URL is malformed (${urlIssues.join(',')})`);
+  }
   if (!key) throw new Error('[supabase] SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY not set');
+  if (key.startsWith('sb_publishable_')) {
+    throw new Error('[supabase] refusing publishable key where server secret key is required');
+  }
+  const rawKey =
+    resolveSupabaseSecretKey(process.env).source === 'secret'
+      ? process.env.SUPABASE_SECRET_KEY
+      : process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const keyIssues = inspectEnvValueHygiene(rawKey);
+  if (keyIssues.length > 0) {
+    throw new Error(`[supabase] Supabase server key is malformed (${keyIssues.join(',')})`);
+  }
 
   cached = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
