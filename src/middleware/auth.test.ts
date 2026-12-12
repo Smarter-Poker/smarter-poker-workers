@@ -26,9 +26,11 @@ describe('requireCronSecret', () => {
     }
   });
 
-  it('fails closed when the secret is unset', async () => {
+  it('fails closed when the secret is unset or malformed', async () => {
     delete process.env.CRON_SECRET;
     expect((await call('Bearer ')).status).toBe(500);
+    process.env.CRON_SECRET = 'poisoned-cron-secret\\n';
+    expect((await call('Bearer poisoned-cron-secret\\n')).status).toBe(500);
   });
 
   it('compares in constant time, never with !==', () => {

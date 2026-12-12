@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
+import { inspectEnvValueHygiene } from '../lib/envHygiene.js';
 
 /**
  * Constant-time comparison of a presented bearer token with the secret. Both
@@ -24,6 +25,11 @@ export const requireCronSecret: MiddlewareHandler = async (c, next) => {
   const expected = process.env.CRON_SECRET;
   if (!expected) {
     console.error('[auth] FATAL: CRON_SECRET not set in env');
+    return c.json({ error: 'server misconfigured' }, 500);
+  }
+  const hygieneIssues = inspectEnvValueHygiene(expected);
+  if (hygieneIssues.length > 0) {
+    console.error(`[auth] FATAL: CRON_SECRET is malformed (${hygieneIssues.join(',')})`);
     return c.json({ error: 'server misconfigured' }, 500);
   }
   const auth = c.req.header('Authorization') ?? '';

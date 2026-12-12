@@ -58,7 +58,7 @@ jobs:
         run: node scripts/ci/check-sensitive-paths-reviewed.mjs
 
       - name: Install deps
-        run: npm install --no-audit --no-fund --legacy-peer-deps
+        run: npm ci --ignore-scripts --no-audit --no-fund --legacy-peer-deps
 
       - name: Typecheck
         run: npm run typecheck
