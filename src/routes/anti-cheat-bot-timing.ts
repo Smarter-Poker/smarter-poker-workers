@@ -10,9 +10,13 @@
  * — they pause to think, look at chat, refill their drink. Bots running an
  * action policy hit the server within a tight ms window.
  *
- * Signal: per user, collect last 100 action timestamps from
- * hand_history.actions[] over the last 7 days. Compute std-dev of
- * delta-between-action-and-prior-action. Flag thresholds:
+ * Execution path (Wave 2 DB + Workers hardening, 2026-12-16):
+ *   Aggregates per-hand sorted per-user action timing deltas inside Postgres
+ *   via `public.detect_bot_timing_v1(p_since, p_until, p_max_hands)` (2.43s /
+ *   0 temp spill in production EXPLAIN, replacing 40 serial PostgREST JSONB
+ *   pages that took 49s+ over the network).
+ *
+ * Flag thresholds:
  *   - critical = std-dev < 50ms over 1000+ actions
  *   - high     = std-dev < 100ms over 500+ actions
  *   - medium   = std-dev < 150ms over 200+ actions
@@ -25,25 +29,23 @@
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
-import { pagedSelectKeyset, type KeysetRow } from '../lib/pagedSelectKeyset.js';
 import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
-import { BotTimingAccumulator, timingStats, type TimingHand } from '../lib/integrityScanAccumulators.js';
 
 const LOOKBACK_DAYS = 7;
 const FLAG_DEDUPE_HOURS = 24;
-const MAX_SCAN_HANDS = 20_000;
-/**
- * 500-row pages halve per-query JSONB detoasting and incremental-sort pressure
- * on `hand_history.actions` so every page finishes well under PostgREST's 8s
- * statement timeout.
- */
-export const SCAN_PAGE_SIZE = 500;
+export const MAX_SCAN_HANDS = 20_000;
 export const DEADLINE_MS = 90_000;
-export const READ_BUDGET_MS = 60_000;
-const PAGE_DEADLINE_MS = 15_000;
+/** Slightly above Postgres detect_bot_timing_v1 statement_timeout='30s'. */
+export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
-type TimingKeysetHand = TimingHand & KeysetRow;
+interface BotTimingRpcRow {
+  user_id: string;
+  sample_count: number | string;
+  mean_ms: number | string;
+  std_ms: number | string;
+  hands_scanned: number | string;
+}
 
 interface ScanResult {
   users_scanned: number;
@@ -84,70 +86,49 @@ export async function antiCheatBotTiming(c: Context) {
     errors: [],
   };
 
-  const accumulator = new BotTimingAccumulator();
-  let handsScanned = 0;
-  let handsTruncated = false;
-  let hitBudget = false;
+  let rpcRows: BotTimingRpcRow[] = [];
   let deadlineHit = false;
-  let keysetPagesCount = 0;
-  let cursorEnd: string | null = null;
   try {
-    // Descending keyset cursor on (created_at, id) reads the newest MAX_SCAN_HANDS
-    // via idx_hand_history_created in O(page) without OFFSET timeouts (Dec 15-16).
-    const remainingForRead = Math.max(0, deadlineAt - Date.now());
-    const paged = await pagedSelectKeyset<TimingKeysetHand>(
-      (beforeCreatedAt, beforeId) => {
-        let q = supabase
-          .from('hand_history')
-          .select('id, actions, ended_at, created_at')
-          .gte('created_at', since)
-          .not('actions', 'is', null);
-        if (beforeCreatedAt !== null && beforeId !== null) {
-          q = q
-            .lte('created_at', beforeCreatedAt)
-            .or(
-              `created_at.lt.${beforeCreatedAt},and(created_at.eq.${beforeCreatedAt},id.lt.${beforeId})`,
-            );
-        } else {
-          q = q.lt('created_at', until);
-        }
-        return q
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false });
-      },
-      {
-        maxRows: MAX_SCAN_HANDS,
-        pageSize: SCAN_PAGE_SIZE,
-        budgetMs: Math.min(READ_BUDGET_MS, remainingForRead),
-        pageDeadlineMs: PAGE_DEADLINE_MS,
-        onPage: (page) => { for (const hand of page) accumulator.addHand(hand); },
-      },
+    const remainingForRpc = Math.max(0, deadlineAt - Date.now());
+    const { data, error: rpcErr } = await withDeadline(
+      supabase.rpc('detect_bot_timing_v1', {
+        p_since: since,
+        p_until: until,
+        p_max_hands: MAX_SCAN_HANDS,
+      } as Record<string, unknown>),
+      Math.min(RPC_DEADLINE_MS, remainingForRpc),
+      'detect_bot_timing_v1 RPC',
     );
-    handsScanned = paged.count;
-    handsTruncated = paged.hitRowCap || paged.hitBudget;
-    hitBudget = paged.hitBudget;
-    keysetPagesCount = paged.pages;
-    cursorEnd = paged.cursorEnd;
+    if (rpcErr) {
+      result.errors.push(`detect_bot_timing_v1: ${rpcErr.message}`);
+      return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+    }
+    rpcRows = (data ?? []) as BotTimingRpcRow[];
     if (Date.now() >= deadlineAt) deadlineHit = true;
-  } catch (readErr) {
+  } catch (err) {
     result.errors.push(
-      `hand_history scan: ${readErr instanceof Error ? readErr.message : 'read failed'}`,
+      `detect_bot_timing_v1: ${err instanceof Error ? err.message : 'rpc failed'}`,
     );
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  // Every page has now been read successfully. Only sufficient statistics
-  // remain; no finding is written from a partially failed scan.
+  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
+  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
+
   const candidates: BotTimingFlagRow[] = [];
-  for (const [userId, moments] of accumulator.users) {
-    if (moments.count < 200) continue;
+  for (const row of rpcRows) {
+    const userId = String(row.user_id ?? '');
+    if (!userId) continue;
+    const sampleCount = Number(row.sample_count ?? 0);
+    const mean = Number(row.mean_ms ?? 0);
+    const std = Number(row.std_ms ?? 0);
+    if (sampleCount < 200) continue;
     result.users_scanned += 1;
 
-    const { mean, std } = timingStats(moments);
     let severity: 'medium' | 'high' | 'critical' | null = null;
-    if (std < 50 && moments.count >= 1000) severity = 'critical';
-    else if (std < 100 && moments.count >= 500) severity = 'high';
-    else if (std < 150 && moments.count >= 200) severity = 'medium';
+    if (std < 50 && sampleCount >= 1000) severity = 'critical';
+    else if (std < 100 && sampleCount >= 500) severity = 'high';
+    else if (std < 150 && sampleCount >= 200) severity = 'medium';
     if (!severity) continue;
 
     candidates.push({
@@ -156,7 +137,7 @@ export async function antiCheatBotTiming(c: Context) {
       severity,
       reason: JSON.stringify({
         detector: 'bot_action_timing_variance_v1',
-        actions_sampled: moments.count,
+        actions_sampled: sampleCount,
         mean_delta_ms: Math.round(mean),
         std_delta_ms: Math.round(std),
         lookback_days: LOOKBACK_DAYS,
@@ -252,6 +233,7 @@ export async function antiCheatBotTiming(c: Context) {
 
   return c.json({
     ok: result.errors.length === 0,
+    detector_rpc: 'detect_bot_timing_v1',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
     lookback_days: LOOKBACK_DAYS,
@@ -259,11 +241,7 @@ export async function antiCheatBotTiming(c: Context) {
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
     hands_truncated: handsTruncated,
-    hit_budget: hitBudget,
     deadline_hit: deadlineHit,
-    page_size: SCAN_PAGE_SIZE,
-    pages: keysetPagesCount,
-    cursor_end: cursorEnd,
     duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,
     ...result,

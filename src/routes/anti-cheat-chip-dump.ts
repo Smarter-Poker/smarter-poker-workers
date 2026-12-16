@@ -11,11 +11,12 @@
  * session, but if the same A-loses-to-B pattern recurs across many hands
  * within 24h with a high loss ratio, it's likely chip dumping.
  *
- * Signal: aggregate hand_history.players by (giver_id, receiver_id) pairs
- * over last 24h. Compute:
- *   - hands_played_together
- *   - giver's net loss to this specific receiver
- *   - giver's net result with everyone else
+ * Execution path (Wave 2 DB + Workers hardening, 2026-12-16):
+ *   Aggregates up to MAX_SCAN_HANDS (50,000) recent completed hands inside
+ *   Postgres via `public.detect_chip_dump_v1(p_since, p_until, p_max_hands)`
+ *   (1.26s / 0 temp spill in production EXPLAIN, replacing 100 serial
+ *   PostgREST JSONB pages that exceeded 60s HTTP timeouts).
+ *
  * Threshold:
  *   - high     = pair has 30+ hands together AND giver lost > 80% of those AND
  *                net transfer > 5000 chips
@@ -25,36 +26,34 @@
  * Per Tier-E v1 contract: FLAG-ONLY. Both ids in the pair get a flag row
  * (giver and receiver — admin reviews the pair-level evidence in `reason`).
  *
- * Note: this is intentionally narrower than the existing collusion-scan.ts
- * (which checks 4 patterns including soft-play and timing-correlation).
- * Chip-dump-specific gives admins one focused queue rather than blending
- * dump signal into the existing collusion view.
- *
  * Auth: /cron/* middleware chain.
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
-import { pagedSelectKeyset } from '../lib/pagedSelectKeyset.js';
 import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
-import { ChipDumpAccumulator, type ChipDumpHand } from '../lib/integrityScanAccumulators.js';
 
 const WINDOW_HOURS = 24;
 const FLAG_DEDUPE_HOURS = 24;
 const MIN_HANDS_TOGETHER = 30;
 const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
-const MAX_SCAN_HANDS = 50_000;
-/**
- * 500-row pages halve per-query JSONB detoasting and incremental-sort pressure
- * on `hand_history` so every page finishes well under PostgREST's 8s statement
- * timeout (Dec 16 22:30Z timeout at 1,000 rows/page).
- */
-export const SCAN_PAGE_SIZE = 500;
+export const MAX_SCAN_HANDS = 50_000;
 export const DEADLINE_MS = 90_000;
-export const READ_BUDGET_MS = 60_000;
-const PAGE_DEADLINE_MS = 15_000;
+/** Slightly above Postgres detect_chip_dump_v1 statement_timeout='30s'. */
+export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
+
+interface ChipDumpRpcRow {
+  giver: string;
+  receiver: string;
+  hands_together: number | string;
+  giver_losses_to_receiver: number | string;
+  net_transfer: number | string;
+  giver_total_hands: number | string;
+  giver_total_wins: number | string;
+  hands_scanned: number | string;
+}
 
 interface ScanResult {
   pairs_scanned: number;
@@ -99,90 +98,64 @@ export async function antiCheatChipDump(c: Context) {
     errors: [],
   };
 
-  const accumulator = new ChipDumpAccumulator();
-  const { pairs, userTotals } = accumulator;
-  let handsScanned = 0;
-  let handsTruncated = false;
-  let hitBudget = false;
+  let rpcRows: ChipDumpRpcRow[] = [];
   let deadlineHit = false;
-  let keysetPagesCount = 0;
-  let cursorEnd: string | null = null;
   try {
-    // Descending keyset cursor on (created_at, id) uses idx_hand_history_created
-    // in O(page) instead of O(offset) scans that caused 69-223s timeouts (Dec 15-16).
-    // Plain .lte('created_at', beforeCreatedAt) stays as an Index Cond alongside
-    // the strict .or() tiebreaker so deep pages never degrade to full-window filters.
-    const remainingForRead = Math.max(0, deadlineAt - Date.now());
-    const paged = await pagedSelectKeyset<ChipDumpHand>(
-      (beforeCreatedAt, beforeId) => {
-        let q = supabase
-          .from('hand_history')
-          .select('id, players, winners, pot_size, created_at')
-          .gte('created_at', since)
-          .not('ended_at', 'is', null);
-        if (beforeCreatedAt !== null && beforeId !== null) {
-          q = q
-            .lte('created_at', beforeCreatedAt)
-            .or(
-              `created_at.lt.${beforeCreatedAt},and(created_at.eq.${beforeCreatedAt},id.lt.${beforeId})`,
-            );
-        } else {
-          q = q.lt('created_at', until);
-        }
-        return q
-          .order('created_at', { ascending: false })
-          .order('id', { ascending: false });
-      },
-      {
-        maxRows: MAX_SCAN_HANDS,
-        pageSize: SCAN_PAGE_SIZE,
-        budgetMs: Math.min(READ_BUDGET_MS, remainingForRead),
-        pageDeadlineMs: PAGE_DEADLINE_MS,
-        onPage: (page) => { for (const hand of page) accumulator.addHand(hand); },
-      },
+    const remainingForRpc = Math.max(0, deadlineAt - Date.now());
+    const { data, error: rpcErr } = await withDeadline(
+      supabase.rpc('detect_chip_dump_v1', {
+        p_since: since,
+        p_until: until,
+        p_max_hands: MAX_SCAN_HANDS,
+      } as Record<string, unknown>),
+      Math.min(RPC_DEADLINE_MS, remainingForRpc),
+      'detect_chip_dump_v1 RPC',
     );
-    handsScanned = paged.count;
-    handsTruncated = paged.hitRowCap || paged.hitBudget;
-    hitBudget = paged.hitBudget;
-    keysetPagesCount = paged.pages;
-    cursorEnd = paged.cursorEnd;
+    if (rpcErr) {
+      result.errors.push(`detect_chip_dump_v1: ${rpcErr.message}`);
+      return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+    }
+    rpcRows = (data ?? []) as ChipDumpRpcRow[];
     if (Date.now() >= deadlineAt) deadlineHit = true;
-  } catch (readErr) {
+  } catch (err) {
     result.errors.push(
-      `hand_history scan: ${readErr instanceof Error ? readErr.message : 'read failed'}`,
+      `detect_chip_dump_v1: ${err instanceof Error ? err.message : 'rpc failed'}`,
     );
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  // Reads completed before the first flag write. No raw hand JSON remains.
-  result.pairs_scanned = pairs.size;
+  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
+  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
+  result.pairs_scanned = rpcRows.length;
 
-  // Evaluate each pair against thresholds and build candidate flag rows.
+  // Evaluate each aggregated pair against thresholds and build candidate flag rows.
   const candidates: ChipDumpFlagCandidate[] = [];
-  for (const acc of pairs.values()) {
-    if (acc.hands_together < MIN_HANDS_TOGETHER) continue;
-    const lossRatio = acc.giver_losses_to_receiver / acc.hands_together;
+  for (const row of rpcRows) {
+    const giver = String(row.giver ?? '');
+    const receiver = String(row.receiver ?? '');
+    if (!giver || !receiver || giver === receiver) continue;
+
+    const handsTogether = Number(row.hands_together ?? 0);
+    const giverLosses = Number(row.giver_losses_to_receiver ?? 0);
+    const netTransfer = Number(row.net_transfer ?? 0);
+    const giverTotalHands = Number(row.giver_total_hands ?? 0);
+    const giverTotalWins = Number(row.giver_total_wins ?? 0);
+
+    if (handsTogether < MIN_HANDS_TOGETHER) continue;
+    const lossRatio = giverLosses / handsTogether;
     if (lossRatio < MIN_LOSS_RATIO) continue;
-    if (acc.net_transfer < MIN_NET_CHIPS) continue;
+    if (netTransfer < MIN_NET_CHIPS) continue;
 
     // Round 69 fix: compute giver's win rate EXCLUDING the contaminated pair.
-    // Otherwise a savvy cheater whose only losing record is to the receiver
-    // looks like a "bad player" overall and never crosses the critical tier
-    // (giverWinRateOverall >= 0.5).
-    const giverTotals = userTotals.get(acc.giver);
-    // The former second pair map incremented once beside hands_together and
-    // always recorded zero wins: this pair exists only when the giver loses.
-    // Reuse those identical counters instead of retaining a duplicate map.
-    const vsPair = { hands: acc.hands_together, wins: 0 };
-    const handsExcludingPair = (giverTotals?.hands ?? 0) - vsPair.hands;
-    const winsExcludingPair = (giverTotals?.wins ?? 0) - vsPair.wins;
+    const handsExcludingPair = giverTotalHands - handsTogether;
+    const winsExcludingPair = giverTotalWins;
     const giverWinRateExcludingPair =
       handsExcludingPair > 0 ? winsExcludingPair / handsExcludingPair : 0;
     const severity = giverWinRateExcludingPair >= 0.5 ? 'critical' : 'high';
 
-    for (const playerId of [acc.giver, acc.receiver]) {
-      const counterparty = playerId === acc.giver ? acc.receiver : acc.giver;
-      const role = playerId === acc.giver ? 'giver' : 'receiver';
+    for (const playerId of [giver, receiver]) {
+      const counterparty = playerId === giver ? receiver : giver;
+      const role = playerId === giver ? 'giver' : 'receiver';
       candidates.push({
         playerId,
         counterparty,
@@ -194,9 +167,9 @@ export async function antiCheatChipDump(c: Context) {
             detector: 'chip_dump_pair_v2',
             role,
             counterparty_user_id: counterparty,
-            hands_together: acc.hands_together,
+            hands_together: handsTogether,
             giver_loss_ratio: Number(lossRatio.toFixed(3)),
-            net_chips_transferred: Math.round(acc.net_transfer),
+            net_chips_transferred: Math.round(netTransfer),
             giver_win_rate_excluding_pair: Number(giverWinRateExcludingPair.toFixed(3)),
             window_hours: WINDOW_HOURS,
           }),
@@ -304,6 +277,7 @@ export async function antiCheatChipDump(c: Context) {
 
   return c.json({
     ok: result.errors.length === 0,
+    detector_rpc: 'detect_chip_dump_v1',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
     window_hours: WINDOW_HOURS,
@@ -311,11 +285,7 @@ export async function antiCheatChipDump(c: Context) {
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
     hands_truncated: handsTruncated,
-    hit_budget: hitBudget,
     deadline_hit: deadlineHit,
-    page_size: SCAN_PAGE_SIZE,
-    pages: keysetPagesCount,
-    cursor_end: cursorEnd,
     duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,
     ...result,
