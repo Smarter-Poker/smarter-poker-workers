@@ -23,8 +23,8 @@ import {
 import { processDirectMessages } from '../lib/content-engine/HorseMessengerEngine.js';
 import { engineEnabled, loadFleet } from '../lib/content-engine/Fleet.js';
 
-async function withDeadline<T>(
-  fn: () => Promise<T>,
+export async function withDeadline<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
   deadlineMs: number,
   label: string,
 ): Promise<T | null> {
@@ -35,18 +35,26 @@ async function withDeadline<T>(
     );
     return null;
   }
+  const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const work = Promise.resolve().then(() => fn(controller.signal));
+  // Absorb late rejections from aborted work after the deadline race settles.
+  work.catch(() => {});
   try {
     return await Promise.race([
-      fn(),
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${label} hit deadline`)),
-          remaining - 1000,
-        );
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`${label} hit deadline`);
+          controller.abort(err);
+          reject(err);
+        }, remaining - 1000);
       }),
     ]);
   } catch (err) {
+    if (!controller.signal.aborted) {
+      controller.abort(err);
+    }
     console.warn(
       `[horses-social-all] [DEADLINE] ${label}:`,
       err instanceof Error ? err.message : err,
@@ -117,20 +125,20 @@ export async function horsesSocialAll(c: Context) {
       const s = (r as { skip_reasons?: Record<string, number> } | null)?.skip_reasons;
       if (s && Object.keys(s).length) results.skip_reasons![step] = s;
     };
-    const timed = async <T>(step: string, fn: () => Promise<T>): Promise<T | null> => {
+    const timed = async <T>(step: string, fn: (signal: AbortSignal) => Promise<T>): Promise<T | null> => {
       const t0 = Date.now();
       const out = await withDeadline(fn, deadline, step);
       results.step_ms![step] = Date.now() - t0;
       return out;
     };
 
-    const likeResult = await timed('likes', () => likePosts(40, true, sharedFleet));
+    const likeResult = await timed('likes', (signal) => likePosts(40, true, sharedFleet, signal));
     results.liked = (likeResult as { liked?: number } | null)?.liked ?? 0;
     if (!likeResult) results.skipped.push('likes');
     keepSkips('likes', likeResult);
 
     if (!(await stillOn('comments'))) return c.json({ success: true, ...results });
-    const commentResult = await timed('comments', () => commentOnPosts(20, true, sharedFleet));
+    const commentResult = await timed('comments', (signal) => commentOnPosts(20, true, sharedFleet, signal));
     const cr = commentResult as {
       commented?: number; avg_relevance?: number; below_floor?: number;
       stale_drafts?: number; skipped_no_content?: number;
@@ -150,7 +158,7 @@ export async function horsesSocialAll(c: Context) {
     keepSkips('comments', commentResult);
 
     if (!(await stillOn('replies'))) return c.json({ success: true, ...results });
-    const replyResult = await timed('replies', () => replyToComments(12, sharedFleet));
+    const replyResult = await timed('replies', (signal) => replyToComments(12, sharedFleet, signal));
     const rr = replyResult as { replied?: number; reply_reasons?: Record<string, number> } | null;
     results.replied = rr?.replied ?? 0;
     // Which rule allowed each reply: the thread engine's decisions, visible.
@@ -159,13 +167,13 @@ export async function horsesSocialAll(c: Context) {
     keepSkips('replies', replyResult);
 
     if (!(await stillOn('reactions'))) return c.json({ success: true, ...results });
-    const reactResult = await timed('reactions', () => reactToComments(20, sharedFleet));
+    const reactResult = await timed('reactions', (signal) => reactToComments(20, sharedFleet, signal));
     results.reacted = (reactResult as { reacted?: number } | null)?.reacted ?? 0;
     if (!reactResult) results.skipped.push('reactions');
     keepSkips('reactions', reactResult);
 
     if (!(await stillOn('DMs'))) return c.json({ success: true, ...results });
-    const dmResult = await timed('DMs', () => processDirectMessages());
+    const dmResult = await timed('DMs', (signal) => processDirectMessages({ signal }));
     if (!dmResult) results.skipped.push('DMs');
     results.dm = (dmResult as { replied?: number } | null)?.replied ?? 0;
     keepSkips('DMs', dmResult);

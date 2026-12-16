@@ -502,14 +502,43 @@ export async function loadBrief(postId: string | undefined): Promise<PostBrief |
 export async function writeComment(
   horse: AuthorHorse,
   post: BriefSource,
+  signal?: AbortSignal,
 ): Promise<WrittenText> {
+  const style = styleSheetFor(horse.profile_id);
+  if (signal?.aborted) {
+    return {
+      text: '',
+      relevance: 0,
+      grounding: [],
+      attempts: 0,
+      belowFloor: false,
+      stale: false,
+      brief: briefForPost(post),
+      style,
+      briefWasStored: false,
+      skipReason: 'deadline',
+    };
+  }
   const stored = await loadBrief(post.postId);
   const brief = stored ?? briefForPost(post);
-  const style = styleSheetFor(horse.profile_id);
-  // Everything already said on this post: the text above it and every comment
-  // under it. 13 of 35 harness comments restated a sentence of the caption
-  // they sat under (p2-voice-c, 2026-09-21). If the thread cannot be read we
-  // cannot prove the comment is new, so the horse stays quiet (fail closed).
+  if (signal?.aborted) {
+    return {
+      text: '',
+      relevance: 0,
+      grounding: [],
+      attempts: 0,
+      belowFloor: false,
+      stale: false,
+      brief,
+      style,
+      briefWasStored: Boolean(stored),
+      skipReason: 'deadline',
+    };
+  }
+  // Everything already said on this post: the text above it and the recent
+  // comments under it. 13 of 35 harness comments restated a sentence of the
+  // caption they sat under (p2-voice-c, 2026-09-21). If the thread cannot be
+  // read we cannot prove the comment is new, so the horse stays quiet (fail closed).
   const said = await sentencesSaidOn(post);
   if (!said) {
     return {
@@ -536,37 +565,37 @@ export async function writeComment(
   return { ...core, brief, style, briefWasStored: Boolean(stored) };
 }
 
-/** Most comments one post can carry before we stop trying to read them all. */
-const THREAD_READ_MAX = 5000;
-const THREAD_PAGE = 1000;
+/**
+ * Bounded recent-comment scan per post for duplicate-sentence detection.
+ * A single indexed descending read keeps latency O(1) inside the hourly
+ * comment loop instead of paginating up to 5,000 rows per post; horse
+ * comments across the entire post lifetime remain additionally guarded by
+ * `horse_phrase_ledger` via `phraseUsedOnPost`.
+ */
+export const THREAD_READ_LIMIT = 500;
 
 /**
- * Sentence keys of everything already said on a post, or null when that
- * cannot be established. Paged, because PostgREST returns at most 1,000 rows
- * per request and a truncated read would look exactly like a complete one.
+ * Sentence keys of the post caption and up to THREAD_READ_LIMIT most recent
+ * comments on the post, or null when the thread cannot be read (fail closed).
  */
 async function sentencesSaidOn(post: BriefSource): Promise<Set<string> | null> {
   const said = new Set<string>(sentenceKeys(post.content ?? ''));
   if (!post.postId) return said;
   try {
     const supa = getSupabase();
-    for (let from = 0; from < THREAD_READ_MAX; from += THREAD_PAGE) {
-      const { data, error } = await supa
-        .from('social_comments')
-        .select('content')
-        .eq('post_id', post.postId)
-        .order('created_at', { ascending: true })
-        .range(from, from + THREAD_PAGE - 1);
-      if (error) {
-        console.warn('[voice] thread read failed:', error.message);
-        return null;
-      }
-      const rows = (data ?? []) as Array<{ content?: string | null }>;
-      for (const row of rows) for (const k of sentenceKeys(row.content ?? '')) said.add(k);
-      if (rows.length < THREAD_PAGE) return said;
+    const { data, error } = await supa
+      .from('social_comments')
+      .select('content')
+      .eq('post_id', post.postId)
+      .order('created_at', { ascending: false })
+      .limit(THREAD_READ_LIMIT);
+    if (error) {
+      console.warn('[voice] thread read failed:', error.message);
+      return null;
     }
-    // More comments than we will read: novelty cannot be proven.
-    return null;
+    const rows = (data ?? []) as Array<{ content?: string | null }>;
+    for (const row of rows) for (const k of sentenceKeys(row.content ?? '')) said.add(k);
+    return said;
   } catch (e) {
     console.warn('[voice] thread read threw:', e instanceof Error ? e.message : e);
     return null;

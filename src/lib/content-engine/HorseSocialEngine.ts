@@ -298,6 +298,35 @@ function noteLedgerFailures(skips: SkipReasons, before: number): void {
     if (failed > 0) bump(skips, 'ledger_unreadable', failed);
 }
 
+/**
+ * Sleep up to `ms` milliseconds, waking up immediately and clearing the timer
+ * if `signal` aborts. Returns `true` when the sleep completed normally, or
+ * `false` when cancelled by `signal`.
+ */
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const onAbort = () => {
+            if (done) return;
+            done = true;
+            if (timer !== undefined) clearTimeout(timer);
+            resolve(false);
+        };
+        timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            signal?.removeEventListener('abort', onAbort);
+            resolve(true);
+        }, ms);
+        if (!done) {
+            signal?.addEventListener('abort', onAbort, { once: true });
+        }
+    });
+}
+
 // Get random delay for natural pacing (1-5 seconds)
 function getRandomDelay() {
     return 1000 + Math.random() * 4000;
@@ -322,10 +351,11 @@ const PENDING_READ_MAX = 10_000;
 /**
  * Send friend requests from horses to other horses AND real users
  */
-export async function sendFriendRequests(maxRequests = 10) {
+export async function sendFriendRequests(maxRequests = 10, signal?: AbortSignal) {
     console.debug('\n🤝 SENDING FRIEND REQUESTS...');
     const skips: SkipReasons = {};
 
+    if (signal?.aborted) return { sent: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { sent: 0, skip_reasons: { engine_disabled: 1 } };
 
     // Get all horses (A1: the paged roster, not the first 1,000 rows)
@@ -369,6 +399,10 @@ export async function sendFriendRequests(maxRequests = 10) {
 
     // Each horse sends a few friend requests
     for (const horse of senders.slice(0, maxRequests * 2)) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         // D2: the switch is re-read before every write.
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
@@ -412,11 +446,13 @@ export async function sendFriendRequests(maxRequests = 10) {
             requestsSent++;
 
             if (requestsSent >= maxRequests) break;
+            if (!(await abortableSleep(250, signal))) {
+                bump(skips, 'deadline');
+                break;
+            }
         } else {
             bump(skips, error.code === '23505' ? 'already_related' : 'insert_failed');
         }
-
-        await new Promise(r => setTimeout(r, 500)); // Rate limit
     }
 
     console.debug(`   Sent: ${requestsSent} friend requests`);
@@ -426,10 +462,11 @@ export async function sendFriendRequests(maxRequests = 10) {
 /**
  * Accept pending friend requests
  */
-export async function acceptFriendRequests(maxAccepts = 15) {
+export async function acceptFriendRequests(maxAccepts = 15, signal?: AbortSignal) {
     console.debug('\n✅ ACCEPTING FRIEND REQUESTS...');
     const skips: SkipReasons = {};
 
+    if (signal?.aborted) return { accepted: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { accepted: 0, skip_reasons: { engine_disabled: 1 } };
 
     // Get all horses (A1: the paged roster, not the first 1,000 rows)
@@ -480,6 +517,10 @@ export async function acceptFriendRequests(maxAccepts = 15) {
     let accepted = 0;
 
     for (const request of pending) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         // D2: the switch is re-read before every write.
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
@@ -528,12 +569,14 @@ export async function acceptFriendRequests(maxAccepts = 15) {
                 }
 
                 if (accepted >= maxAccepts) break;
+                if (!(await abortableSleep(200, signal))) {
+                    bump(skips, 'deadline');
+                    break;
+                }
             } else {
                 bump(skips, 'update_failed');
             }
         }
-
-        await new Promise(r => setTimeout(r, 300));
     }
 
     console.debug(`   Accepted: ${accepted} requests`);
@@ -553,6 +596,7 @@ export async function commentOnPosts(
     maxComments = 20,
     includeRealUsers = true,
     prefetchedRoster?: Awaited<ReturnType<typeof loadFleet>> | null,
+    signal?: AbortSignal,
 ) {
     const now = new Date();
     const skips: SkipReasons = {};
@@ -560,6 +604,7 @@ export async function commentOnPosts(
 
     console.debug(`\n💬 HORSES COMMENTING ON POSTS...`);
 
+    if (signal?.aborted) return { commented: 0, activeHorses: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { commented: 0, activeHorses: 0, skip_reasons: { engine_disabled: 1 } };
 
     // Get all horses (A1: the paged roster, not the first 1,000 rows)
@@ -617,6 +662,10 @@ export async function commentOnPosts(
     // Each ACTIVE horse may comment on some posts (bounded attempts prevent
     // walking all ~450 online horses for 235s when drafts are scarce).
     for (const horse of activeHorses) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (attempts >= maxAttempts) {
             bump(skips, 'attempt_cap');
             break;
@@ -664,7 +713,11 @@ export async function commentOnPosts(
             linkTitle: post.link_title ?? null,
             linkSiteName: post.link_site_name ?? null,
             metadata: post.metadata ?? null,
-        });
+        }, signal);
+        if (signal?.aborted || written.skipReason === 'deadline') {
+            bump(skips, 'deadline');
+            break;
+        }
         const rawComment = written.text;
         if (!rawComment || rawComment.trim().length < 5) {
             skippedNoContent++;
@@ -691,6 +744,7 @@ export async function commentOnPosts(
         }
 
         // 🟢 DYNAMIC TYPING INDICATOR (Phase 11)
+        let abortedDuringTyping = false;
         try {
             const { data: avatarRows } = await getSupabase()
                 .from('content_authors')
@@ -709,17 +763,24 @@ export async function commentOnPosts(
                 }
             });
 
-            const typingMs = Math.max(1000, Math.min(3000, rawComment.length * 50));
-            console.debug(`   [Live] ${horse.name} is typing on post ${post.id.substring(0,6)}... (${Math.round(typingMs/1000)}s)`);
-            await new Promise(r => setTimeout(r, typingMs));
+            const typingMs = Math.max(400, Math.min(1000, rawComment.length * 15));
+            console.debug(`   [Live] ${horse.name} is typing on post ${post.id.substring(0,6)}... (${Math.round(typingMs)}ms)`);
+            const slept = await abortableSleep(typingMs, signal);
 
             await getSupabase().channel('social-feed').send({
                 type: 'broadcast',
                 event: 'typing',
                 payload: { post_id: post.id, user_id: horse.profile_id, isTyping: false }
             });
+            if (!slept) abortedDuringTyping = true;
         } catch (err) {
             console.warn(`   [Live] Failed to broadcast typing indicator for ${horse.name}`);
+            if (signal?.aborted) abortedDuringTyping = true;
+        }
+
+        if (abortedDuringTyping || signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
         }
 
         if (!(await switchStillOn())) {
@@ -796,10 +857,12 @@ export async function commentOnPosts(
             // comment was counted twice on the post.
 
             if (commented >= maxComments) break;
+            // Bounded abortable pacing between actual comments
+            if (!(await abortableSleep(150 + Math.random() * 350, signal))) {
+                bump(skips, 'deadline');
+                break;
+            }
         }
-
-        // Reduced delay between horses (0.5-2 seconds) for cron efficiency
-        await new Promise(r => setTimeout(r, 500 + Math.random() * 1500));
     }
 
     noteLedgerFailures(skips, ledgerBefore);
@@ -825,12 +888,14 @@ export async function likePosts(
     maxLikes = 30,
     includeRealUsers = true,
     prefetchedRoster?: Awaited<ReturnType<typeof loadFleet>> | null,
+    signal?: AbortSignal,
 ) {
     const now = new Date();
     const skips: SkipReasons = {};
 
     console.debug(`\n❤️ HORSES LIKING POSTS...`);
 
+    if (signal?.aborted) return { liked: 0, activeHorses: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { liked: 0, activeHorses: 0, skip_reasons: { engine_disabled: 1 } };
 
     // Get all horses (A1: the paged roster, not the first 1,000 rows)
@@ -872,10 +937,21 @@ export async function likePosts(
     if (!posts?.length) return { liked: 0, activeHorses: activeHorses.length, skip_reasons: skips };
 
     let liked = 0;
+    let attempts = 0;
+    const maxAttempts = Math.max(maxLikes * 4, 80);
     let switchedOff = false;
+    let aborted = false;
 
     // Each ACTIVE horse may like some posts
     for (const horse of activeHorses) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
+        if (attempts >= maxAttempts) {
+            bump(skips, 'attempt_cap');
+            break;
+        }
         // Check probability based on this horse's activity rate
         const activityRate = getHorseActivityRate(horse.profile_id, 'like');
         if (Math.random() > activityRate) {
@@ -886,10 +962,17 @@ export async function likePosts(
         // Pick 1-3 random posts for this horse to like (unbiased Fisher-Yates)
         const numToLike = 1 + Math.floor(Math.random() * 3);
         const shuffledPosts = shuffleHorses(posts.filter(p => p.author_id !== horse.profile_id));
+        let horseLiked = 0;
 
-        for (let i = 0; i < numToLike && liked < maxLikes; i++) {
+        for (let i = 0; i < numToLike && liked < maxLikes && attempts < maxAttempts; i++) {
+            if (signal?.aborted) {
+                bump(skips, 'deadline');
+                aborted = true;
+                break;
+            }
             const post = shuffledPosts[i];
             if (!post) break;
+            attempts++;
 
             // D2: the switch is re-read before every write.
             if (!(await switchStillOn())) {
@@ -921,6 +1004,12 @@ export async function likePosts(
             }
             if (existing.length) continue;
 
+            if (signal?.aborted) {
+                bump(skips, 'deadline');
+                aborted = true;
+                break;
+            }
+
             // Phase 16: Pick a weighted reaction type
             const reactionRoll = Math.random();
             let reaction = 'like';
@@ -946,6 +1035,7 @@ export async function likePosts(
 
                 console.debug(`   ${horse.name} liked a post ❤️`);
                 liked++;
+                horseLiked++;
 
                 // like_count is kept by the database: the AFTER INSERT trigger
                 // trg_sync_like_count adds 1 for this row. 2026-09-21: the engine
@@ -956,7 +1046,7 @@ export async function likePosts(
             }
         }
 
-        if (switchedOff) break;
+        if (switchedOff || aborted) break;
 
         // 2026-09-05: the cap ends the run. Without this break the loop kept
         // walking every remaining active horse with a 0.5-2s sleep each, so a
@@ -964,8 +1054,12 @@ export async function likePosts(
         // comments, replies and reactions were skipped on every fire.
         if (liked >= maxLikes) break;
 
-        // Reduced delay between horses (0.5-2 seconds) for cron efficiency
-        await new Promise(r => setTimeout(r, 500 + Math.random() * 1500));
+        // Only pace after a horse actually liked a post; no-op horses do not
+        // burn artificial sleep budget.
+        if (horseLiked > 0 && !(await abortableSleep(150 + Math.random() * 300, signal))) {
+            bump(skips, 'deadline');
+            break;
+        }
     }
 
     console.debug(`   Liked: ${liked} posts from ${activeHorses.length} active horses`);
@@ -1009,6 +1103,7 @@ async function findReplyId(postId: string, horseId: string, parentId: string): P
 export async function replyToComments(
     maxReplies = 15,
     prefetchedRoster?: Awaited<ReturnType<typeof loadFleet>> | null,
+    signal?: AbortSignal,
 ) {
     const now = new Date();
     const skips: SkipReasons = {};
@@ -1016,6 +1111,7 @@ export async function replyToComments(
 
     console.debug(`\n💬 HORSES REPLYING TO COMMENTS...`);
 
+    if (signal?.aborted) return { replied: 0, activeHorses: 0, reply_reasons: {}, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { replied: 0, activeHorses: 0, reply_reasons: {}, skip_reasons: { engine_disabled: 1 } };
 
     // Get all horses (A1: the paged roster; alias is how a horse notices it was addressed)
@@ -1088,6 +1184,10 @@ export async function replyToComments(
     const livePosts = new Map();
     let postsUnreadable = 0;
     for (let i = 0; i < candidateIds.length; i += POST_ID_CHUNK) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { replied: 0, activeHorses: activeHorses.length, reply_reasons: {}, skip_reasons: skips, threads_read: 0 };
+        }
         const chunk = candidateIds.slice(i, i + POST_ID_CHUNK);
         const { data, error } = await liveSocialPosts(getSupabase()
             .from('social_posts')
@@ -1111,6 +1211,10 @@ export async function replyToComments(
     const threads = new Map<string, ThreadComment[]>();
     const livePostIds = [...livePosts.keys()];
     for (let i = 0; i < livePostIds.length; i += THREAD_POST_CHUNK) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { replied: 0, activeHorses: activeHorses.length, reply_reasons: {}, skip_reasons: skips, threads_read: threads.size };
+        }
         const chunk = livePostIds.slice(i, i + THREAD_POST_CHUNK);
         try {
             const { rows, truncated } = await pagedSelect(
@@ -1151,6 +1255,10 @@ export async function replyToComments(
     const reasons: Record<string, number> = {};
 
     for (const horse of activeHorses) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         // D2: the switch is re-read before every horse.
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
@@ -1217,6 +1325,10 @@ export async function replyToComments(
         // P2C-04: the post and the comment being answered are re-read
         // immediately before the reply is written, and both must still be
         // live; either may have been deleted or hidden since the thread read.
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
             break;
@@ -1294,10 +1406,11 @@ export async function replyToComments(
             // (2026-09-21, the same double count as top-level comments).
 
             if (replied >= maxReplies) break;
+            if (!(await abortableSleep(150 + Math.random() * 350, signal))) {
+                bump(skips, 'deadline');
+                break;
+            }
         }
-
-        // Reduced delay between horses (0.5-2 seconds) for cron efficiency
-        await new Promise(r => setTimeout(r, 500 + Math.random() * 1500));
     }
 
     noteLedgerFailures(skips, ledgerBefore);
@@ -1404,12 +1517,14 @@ export async function runSocialInteractions(options = {}) {
 export async function reactToComments(
     maxReactions = 15,
     prefetchedRoster?: Awaited<ReturnType<typeof loadFleet>> | null,
+    signal?: AbortSignal,
 ) {
     const now = new Date();
     const skips: SkipReasons = {};
 
     console.debug(`\n🔥 HORSES REACTING TO COMMENTS...`);
 
+    if (signal?.aborted) return { reacted: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { reacted: 0, skip_reasons: { engine_disabled: 1 } };
 
     // A1: the paged roster, not the first 1,000 rows
@@ -1450,6 +1565,10 @@ export async function reactToComments(
     const commentPostIds = [...new Set(horseComments.map(c => c.post_id).filter(Boolean))];
     const livePostIds = new Set();
     for (let i = 0; i < commentPostIds.length; i += POST_ID_CHUNK) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { reacted: 0, skip_reasons: skips };
+        }
         const chunk = commentPostIds.slice(i, i + POST_ID_CHUNK);
         const { data: livePostRows, error: livePostErr } = await liveSocialPosts(getSupabase()
             .from('social_posts')
@@ -1468,6 +1587,10 @@ export async function reactToComments(
     let reacted = 0;
 
     for (const horse of activeHorses) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (Math.random() > 0.3) continue; // 30% chance to react
 
         const eligibleComments = recentComments.filter(c => c.author_id !== horse.profile_id);
@@ -1513,6 +1636,11 @@ export async function reactToComments(
             continue;
         }
 
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
+
         // Weighted reaction type
         const roll = Math.random();
         let reaction = 'like';
@@ -1533,12 +1661,14 @@ export async function reactToComments(
         if (!error) {
             reacted++;
             console.debug(`   ${horse.name} reacted ${reaction} to a comment`);
+            if (reacted >= maxReactions) break;
+            if (!(await abortableSleep(150, signal))) {
+                bump(skips, 'deadline');
+                break;
+            }
         } else {
             bump(skips, 'insert_failed');
         }
-
-        if (reacted >= maxReactions) break;
-        await new Promise(r => setTimeout(r, 500));
     }
 
     console.debug(`   Reacted to ${reacted} comments`);

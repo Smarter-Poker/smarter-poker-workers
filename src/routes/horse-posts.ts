@@ -30,7 +30,7 @@
 import type { Context } from 'hono';
 import { publicationDeliverySummary } from '../lib/content-engine/PublicationEvidence.js';
 import { isDueForPost, DUE_WINDOW_HOURS } from '../lib/content-engine/FleetScheduler.js';
-import { loadFleet, engineEnabled, engineSwitch } from '../lib/content-engine/Fleet.js';
+import { loadFleet, engineEnabled, engineSwitch, type EngineSwitchState } from '../lib/content-engine/Fleet.js';
 import {
   fleetSlotId,
   prepareSharedHorseVideoSupply,
@@ -47,12 +47,19 @@ export const MAX_POSTS_PER_RUN = 80;
 // across both producers, below the active fleet's 2,065 scheduled slots.
 // Serve the existing due cohort, never force a post or relax source guards.
 export const MAX_NEW_HORSE_POSTS_PER_RUN = MAX_POSTS_PER_RUN;
-const DEADLINE_MS = 540_000;
-// One at a time. Two workers picking assets concurrently both saw the same
-// clip as fresh and both posted it (4 repeats on 2026-09-05); the ledger's
-// unique index is per (asset, horse), so it cannot referee a cross-horse
-// race. ~30 horses an hour at 2 to 5 seconds each is well inside the budget.
-const CONCURRENCY = 1;
+export const DEADLINE_MS = 540_000;
+// Bounded concurrency pool. All publication paths (video, news, grounded)
+// enforce slot/asset/semantic uniqueness atomically in Postgres RPCs, so three
+// concurrent lanes cut hourly wall-clock time ~3x while keeping per-horse
+// isolation, fail-closed error handling, and bounded load on Supabase/RSS.
+export const CONCURRENCY = 3;
+// Refresh the master kill switch on a short TTL (10s) shared across lanes
+// instead of issuing 80 serial fresh DB round-trips per run, while still
+// halting promptly when an operator flips content_settings.engine_enabled.
+export const SWITCH_CACHE_TTL_MS = 10_000;
+// Never start post-run style-sheet syncing after deadlineHit or with < 15s
+// remaining before DEADLINE_MS.
+export const STYLE_SYNC_MIN_REMAINING_MS = 15_000;
 
 function stableRingHash(input: string): number {
   let h = 2166136261;
@@ -145,19 +152,52 @@ export async function horsePosts(c: Context) {
 
     const ledgerFailuresBefore = ledgerReadFailureTotal();
     const newsSourcesCache: NewsSourcesCache = new Map();
+    const switchCache: {
+      state: EngineSwitchState;
+      at: number;
+      inFlight: Promise<EngineSwitchState> | null;
+    } = {
+      state: 'on',
+      at: startedAt,
+      inFlight: null,
+    };
     const worker = async () => {
       while (run.cursor < queue.length && !run.halt && !run.unknown) {
         if (run.created >= MAX_NEW_HORSE_POSTS_PER_RUN) return;
-        if (Date.now() - startedAt > DEADLINE_MS) {
+        if (Date.now() - startedAt >= DEADLINE_MS) {
           run.deadlineHit = true;
           return;
         }
-        // Ask the switch again before every horse, with a fresh read.
-        const state = await engineSwitch({ fresh: true });
-        if (state !== 'on') {
-          run.halt = state === 'off' ? 'engine_disabled' : 'engine_unreadable';
+        // Re-read the kill switch fresh at most once per SWITCH_CACHE_TTL_MS,
+        // deduplicating concurrent refreshes across worker lanes.
+        if (Date.now() - switchCache.at >= SWITCH_CACHE_TTL_MS) {
+          if (!switchCache.inFlight) {
+            switchCache.inFlight = (async () => {
+              try {
+                const freshState = await engineSwitch({ fresh: true });
+                switchCache.state = freshState;
+              } catch {
+                switchCache.state = 'unreadable';
+              }
+              switchCache.at = Date.now();
+              return switchCache.state;
+            })().finally(() => {
+              switchCache.inFlight = null;
+            });
+          }
+          await switchCache.inFlight;
+        }
+        if (switchCache.state !== 'on') {
+          run.halt = switchCache.state === 'off' ? 'engine_disabled' : 'engine_unreadable';
           return;
         }
+        // Re-check run guards and queue bounds synchronously after any await.
+        if (run.halt || run.unknown || run.created >= MAX_NEW_HORSE_POSTS_PER_RUN) return;
+        if (Date.now() - startedAt >= DEADLINE_MS) {
+          run.deadlineHit = true;
+          return;
+        }
+        if (run.cursor >= queue.length) return;
         const item = queue[run.cursor++]!;
         let published = false;
         try {
@@ -194,12 +234,23 @@ export async function horsePosts(c: Context) {
             error: err instanceof Error ? err.message : String(err),
           });
         }
-        // Only pace after an actual publish; skipped/exhausted horses do not
-        // need a 400ms sleep.
-        if (published) await new Promise((r) => setTimeout(r, 400));
+        // Only pace after an actual publish when more work remains inside budget.
+        if (
+          published
+          && !run.halt
+          && !run.unknown
+          && run.cursor < queue.length
+          && run.created < MAX_NEW_HORSE_POSTS_PER_RUN
+          && Date.now() - startedAt < DEADLINE_MS
+        ) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
       }
     };
-    await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+    const workerCount = Math.min(CONCURRENCY, queue.length);
+    if (workerCount > 0) {
+      await Promise.all(Array.from({ length: workerCount }, worker));
+    }
     // Ledger reads that failed during this run. The ledger fails closed (#143),
     // so these show up in `errors` as clips "already posted"; this names the
     // outage instead of letting it read as exhausted supply.
@@ -207,9 +258,14 @@ export async function horsePosts(c: Context) {
 
     // Phase 2: keep the operator-visible copy of each horse's voice in step
     // with the code. Bounded, self-healing, and it never blocks a publish.
-    // Not after the switch stopped the run: an engine that is off writes
-    // nothing more.
-    const styles = run.halt || run.unknown ? { updated: 0 } : await syncStyleSheets(fleet);
+    // Skip when halted, unknown, deadlineHit, or < STYLE_SYNC_MIN_REMAINING_MS
+    // remain before DEADLINE_MS.
+    const remainingBeforeDeadlineMs = DEADLINE_MS - (Date.now() - startedAt);
+    const skipStyleSync = Boolean(run.halt)
+      || run.unknown
+      || run.deadlineHit
+      || remainingBeforeDeadlineMs < STYLE_SYNC_MIN_REMAINING_MS;
+    const styles = skipStyleSync ? { updated: 0 } : await syncStyleSheets(fleet);
 
     const posted = results.filter((r) => r.success);
     const failed = results.filter((r) => !r.success && !r.skipped);
