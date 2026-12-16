@@ -35,7 +35,7 @@
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
-import { scanPages } from '../lib/scanPages.js';
+import { pagedSelectKeyset } from '../lib/pagedSelectKeyset.js';
 import { ChipDumpAccumulator, type ChipDumpHand } from '../lib/integrityScanAccumulators.js';
 
 const WINDOW_HOURS = 24;
@@ -44,6 +44,8 @@ const MIN_HANDS_TOGETHER = 30;
 const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
 const MAX_SCAN_HANDS = 50_000;
+const READ_BUDGET_MS = 60_000;
+const PAGE_DEADLINE_MS = 15_000;
 
 interface ScanResult {
   pairs_scanned: number;
@@ -78,22 +80,46 @@ export async function antiCheatChipDump(c: Context) {
   const { pairs, userTotals } = accumulator;
   let handsScanned = 0;
   let handsTruncated = false;
+  let hitBudget = false;
+  let scanPagesCount = 0;
+  let cursorEnd: string | null = null;
   try {
-    const paged = await scanPages<ChipDumpHand>(
-      () =>
-        supabase
+    // Descending keyset cursor on (created_at, id) uses idx_hand_history_created
+    // in O(page) instead of O(offset) scans that caused 69-223s timeouts (Dec 15-16).
+    // Plain .lte('created_at', beforeCreatedAt) stays as an Index Cond alongside
+    // the strict .or() tiebreaker so deep pages never degrade to full-window filters.
+    const paged = await pagedSelectKeyset<ChipDumpHand>(
+      (beforeCreatedAt, beforeId) => {
+        let q = supabase
           .from('hand_history')
           .select('id, players, winners, pot_size, created_at')
           .gte('created_at', since)
-          .lt('created_at', until)
-          .not('ended_at', 'is', null)
+          .not('ended_at', 'is', null);
+        if (beforeCreatedAt !== null && beforeId !== null) {
+          q = q
+            .lte('created_at', beforeCreatedAt)
+            .or(
+              `created_at.lt.${beforeCreatedAt},and(created_at.eq.${beforeCreatedAt},id.lt.${beforeId})`,
+            );
+        } else {
+          q = q.lt('created_at', until);
+        }
+        return q
           .order('created_at', { ascending: false })
-          .order('id', { ascending: false }),
-      MAX_SCAN_HANDS,
-      (page) => { for (const hand of page) accumulator.addHand(hand); },
+          .order('id', { ascending: false });
+      },
+      {
+        maxRows: MAX_SCAN_HANDS,
+        budgetMs: READ_BUDGET_MS,
+        pageDeadlineMs: PAGE_DEADLINE_MS,
+        onPage: (page) => { for (const hand of page) accumulator.addHand(hand); },
+      },
     );
     handsScanned = paged.count;
-    handsTruncated = paged.truncated;
+    handsTruncated = paged.hitRowCap || paged.hitBudget;
+    hitBudget = paged.hitBudget;
+    scanPagesCount = paged.pages;
+    cursorEnd = paged.cursorEnd;
   } catch (readErr) {
     result.errors.push(
       `hand_history scan: ${readErr instanceof Error ? readErr.message : 'read failed'}`,
@@ -198,6 +224,9 @@ export async function antiCheatChipDump(c: Context) {
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
     hands_truncated: handsTruncated,
+    hit_budget: hitBudget,
+    pages: scanPagesCount,
+    cursor_end: cursorEnd,
     dry_run: scanWindow.dryRun,
     ...result,
   });

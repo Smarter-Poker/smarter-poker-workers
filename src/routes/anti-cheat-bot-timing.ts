@@ -25,12 +25,16 @@
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
-import { scanPages } from '../lib/scanPages.js';
+import { pagedSelectKeyset, type KeysetRow } from '../lib/pagedSelectKeyset.js';
 import { BotTimingAccumulator, timingStats, type TimingHand } from '../lib/integrityScanAccumulators.js';
 
 const LOOKBACK_DAYS = 7;
 const FLAG_DEDUPE_HOURS = 24;
 const MAX_SCAN_HANDS = 20_000;
+const READ_BUDGET_MS = 60_000;
+const PAGE_DEADLINE_MS = 15_000;
+
+type TimingKeysetHand = TimingHand & KeysetRow;
 
 interface ScanResult {
   users_scanned: number;
@@ -64,22 +68,44 @@ export async function antiCheatBotTiming(c: Context) {
   const accumulator = new BotTimingAccumulator();
   let handsScanned = 0;
   let handsTruncated = false;
+  let hitBudget = false;
+  let scanPagesCount = 0;
+  let cursorEnd: string | null = null;
   try {
-    const paged = await scanPages<TimingHand>(
-      () =>
-        supabase
+    // Descending keyset cursor on (created_at, id) reads the newest MAX_SCAN_HANDS
+    // via idx_hand_history_created in O(page) without OFFSET timeouts (Dec 15-16).
+    const paged = await pagedSelectKeyset<TimingKeysetHand>(
+      (beforeCreatedAt, beforeId) => {
+        let q = supabase
           .from('hand_history')
-          .select('actions, ended_at, created_at')
+          .select('id, actions, ended_at, created_at')
           .gte('created_at', since)
-          .lt('created_at', until)
-          .not('actions', 'is', null)
+          .not('actions', 'is', null);
+        if (beforeCreatedAt !== null && beforeId !== null) {
+          q = q
+            .lte('created_at', beforeCreatedAt)
+            .or(
+              `created_at.lt.${beforeCreatedAt},and(created_at.eq.${beforeCreatedAt},id.lt.${beforeId})`,
+            );
+        } else {
+          q = q.lt('created_at', until);
+        }
+        return q
           .order('created_at', { ascending: false })
-          .order('id', { ascending: false }),
-      MAX_SCAN_HANDS,
-      (page) => { for (const hand of page) accumulator.addHand(hand); },
+          .order('id', { ascending: false });
+      },
+      {
+        maxRows: MAX_SCAN_HANDS,
+        budgetMs: READ_BUDGET_MS,
+        pageDeadlineMs: PAGE_DEADLINE_MS,
+        onPage: (page) => { for (const hand of page) accumulator.addHand(hand); },
+      },
     );
     handsScanned = paged.count;
-    handsTruncated = paged.truncated;
+    handsTruncated = paged.hitRowCap || paged.hitBudget;
+    hitBudget = paged.hitBudget;
+    scanPagesCount = paged.pages;
+    cursorEnd = paged.cursorEnd;
   } catch (readErr) {
     result.errors.push(
       `hand_history scan: ${readErr instanceof Error ? readErr.message : 'read failed'}`,
@@ -153,6 +179,9 @@ export async function antiCheatBotTiming(c: Context) {
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
     hands_truncated: handsTruncated,
+    hit_budget: hitBudget,
+    pages: scanPagesCount,
+    cursor_end: cursorEnd,
     dry_run: scanWindow.dryRun,
     ...result,
   });
