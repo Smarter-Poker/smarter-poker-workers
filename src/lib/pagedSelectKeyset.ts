@@ -178,15 +178,20 @@ export async function pagedSelectKeyset<T extends KeysetRow>(
     }
     // Checked BEFORE the page, not after: a budget checked after the fact has
     // already spent the time it was meant to protect.
-    if (now() - started >= opts.budgetMs) {
+    const elapsed = now() - started;
+    if (elapsed >= opts.budgetMs) {
       hitBudget = true;
       break;
     }
 
     const want = Math.min(pageSize, opts.maxRows - count);
+    const pageDeadlineMs = Math.min(
+      opts.pageDeadlineMs ?? DEFAULT_PAGE_DEADLINE_MS,
+      Math.max(1, opts.budgetMs - elapsed),
+    );
     const { data, error } = await withDeadline(
       build(cursorCreatedAt, cursorId).limit(want),
-      opts.pageDeadlineMs ?? DEFAULT_PAGE_DEADLINE_MS,
+      pageDeadlineMs,
       `page ${pages + 1} (${want} rows after ${cursorCreatedAt ?? 'the window start'})`,
     );
     pages += 1;

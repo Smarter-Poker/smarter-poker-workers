@@ -28,6 +28,7 @@ import { getSupabase } from '../supabase.js';
 import { pagedSelect } from '../pagedSelect.js';
 import { loadFleet, engineEnabled } from './Fleet.js';
 import { generateDMReply, seedHorseMemory } from './HumanVoiceEngine.js';
+import { abortableSleep } from './HorseSocialEngine.js';
 
 // Messages from the last 15 minutes are read to the end, up to this ceiling.
 const RECENT_MESSAGES_MAX = 5_000;
@@ -60,10 +61,12 @@ function bump(skips: Record<string, number>, reason: string): void {
  */
 export const HORSE_DM_REPLIES_ENABLED = false;
 
-export async function processDirectMessages(options: { repliesEnabled?: boolean } = {}) {
+export async function processDirectMessages(options: { repliesEnabled?: boolean; signal?: AbortSignal } = {}) {
     console.debug('\n💬 HORSE MESSENGER ENGINE RUNNING...');
     const skips: Record<string, number> = {};
+    const signal = options.signal;
 
+    if (signal?.aborted) return { replied: 0, skip_reasons: { deadline: 1 } };
     if (!(await switchStillOn())) return { replied: 0, skip_reasons: { engine_disabled: 1 } };
     if (!(options.repliesEnabled ?? HORSE_DM_REPLIES_ENABLED)) {
         return { replied: 0, skip_reasons: { dm_replies_held: 1 } };
@@ -134,6 +137,10 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean 
     let convsProcessed = 0;
 
     for (const convId of Object.keys(convMap || {})) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (convsProcessed >= MAX_CONVS_PER_RUN) break; // BUG-R8-03: deadline guard
         // Fetch the conversation details to see who is in it
         const { data: convInfo, error: convErr } = await getSupabase()
@@ -200,6 +207,10 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean 
         if (history[history.length - 1].sender_id === targetHorseId) continue;
 
         // D2: the switch is re-read before the first write in a conversation.
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
             break;
@@ -216,10 +227,12 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean 
             console.debug(`   ${horse.name} read the message (Seen)`);
         }
 
-        // BUG-R8-03 FIX: 2-8s delay was too long when processing multiple convs
-        // Reduced to 1-4s — still feels human, fits within deadline
-        const thinkDelay = 1000 + Math.random() * 3000;
-        await new Promise(r => setTimeout(r, thinkDelay));
+        // Bounded abortable pacing delay before generating reply
+        const thinkDelay = 500 + Math.random() * 1000;
+        if (!(await abortableSleep(thinkDelay, signal))) {
+            bump(skips, 'deadline');
+            break;
+        }
 
         // 4. Generate AI Reply
         console.debug(`   Generating DM reply for ${horse.name} (Conv ~ ${history.length} msgs)...`);
@@ -240,6 +253,10 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean 
         if (!replyContent) continue;
 
         // D2: and again immediately before the message is sent.
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
         if (!(await switchStillOn())) {
             bump(skips, 'engine_disabled');
             break;
@@ -270,8 +287,11 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean 
             bump(skips, 'insert_failed');
         }
 
-        // Delay between replies
-        await new Promise(r => setTimeout(r, 2000));
+        // Bounded abortable delay between replies
+        if (convsProcessed < MAX_CONVS_PER_RUN && !(await abortableSleep(500, signal))) {
+            bump(skips, 'deadline');
+            break;
+        }
     }
 
     console.debug(`   Sent ${repliesSent} automated responses.`);

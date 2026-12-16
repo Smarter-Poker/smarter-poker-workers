@@ -36,6 +36,7 @@ import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
 import { pagedSelectKeyset } from '../lib/pagedSelectKeyset.js';
+import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
 import { ChipDumpAccumulator, type ChipDumpHand } from '../lib/integrityScanAccumulators.js';
 
 const WINDOW_HOURS = 24;
@@ -44,8 +45,16 @@ const MIN_HANDS_TOGETHER = 30;
 const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
 const MAX_SCAN_HANDS = 50_000;
-const READ_BUDGET_MS = 60_000;
+/**
+ * 500-row pages halve per-query JSONB detoasting and incremental-sort pressure
+ * on `hand_history` so every page finishes well under PostgREST's 8s statement
+ * timeout (Dec 16 22:30Z timeout at 1,000 rows/page).
+ */
+export const SCAN_PAGE_SIZE = 500;
+export const DEADLINE_MS = 90_000;
+export const READ_BUDGET_MS = 60_000;
 const PAGE_DEADLINE_MS = 15_000;
+export const FLAG_BATCH_SIZE = 100;
 
 interface ScanResult {
   pairs_scanned: number;
@@ -54,9 +63,23 @@ interface ScanResult {
   errors: string[];
 }
 
+interface ChipDumpFlagCandidate {
+  playerId: string;
+  counterparty: string;
+  row: {
+    player_id: string;
+    flag_type: 'chip_dump';
+    severity: 'high' | 'critical';
+    reason: string;
+    status: 'open';
+  };
+}
+
 export async function antiCheatChipDump(c: Context) {
   const supabase = getSupabase();
-  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
+  const deadlineAt = startedMs + DEADLINE_MS;
 
   let scanWindow;
   try {
@@ -81,13 +104,15 @@ export async function antiCheatChipDump(c: Context) {
   let handsScanned = 0;
   let handsTruncated = false;
   let hitBudget = false;
-  let scanPagesCount = 0;
+  let deadlineHit = false;
+  let keysetPagesCount = 0;
   let cursorEnd: string | null = null;
   try {
     // Descending keyset cursor on (created_at, id) uses idx_hand_history_created
     // in O(page) instead of O(offset) scans that caused 69-223s timeouts (Dec 15-16).
     // Plain .lte('created_at', beforeCreatedAt) stays as an Index Cond alongside
     // the strict .or() tiebreaker so deep pages never degrade to full-window filters.
+    const remainingForRead = Math.max(0, deadlineAt - Date.now());
     const paged = await pagedSelectKeyset<ChipDumpHand>(
       (beforeCreatedAt, beforeId) => {
         let q = supabase
@@ -110,7 +135,8 @@ export async function antiCheatChipDump(c: Context) {
       },
       {
         maxRows: MAX_SCAN_HANDS,
-        budgetMs: READ_BUDGET_MS,
+        pageSize: SCAN_PAGE_SIZE,
+        budgetMs: Math.min(READ_BUDGET_MS, remainingForRead),
         pageDeadlineMs: PAGE_DEADLINE_MS,
         onPage: (page) => { for (const hand of page) accumulator.addHand(hand); },
       },
@@ -118,8 +144,9 @@ export async function antiCheatChipDump(c: Context) {
     handsScanned = paged.count;
     handsTruncated = paged.hitRowCap || paged.hitBudget;
     hitBudget = paged.hitBudget;
-    scanPagesCount = paged.pages;
+    keysetPagesCount = paged.pages;
     cursorEnd = paged.cursorEnd;
+    if (Date.now() >= deadlineAt) deadlineHit = true;
   } catch (readErr) {
     result.errors.push(
       `hand_history scan: ${readErr instanceof Error ? readErr.message : 'read failed'}`,
@@ -130,7 +157,8 @@ export async function antiCheatChipDump(c: Context) {
   // Reads completed before the first flag write. No raw hand JSON remains.
   result.pairs_scanned = pairs.size;
 
-  // Evaluate each pair against thresholds
+  // Evaluate each pair against thresholds and build candidate flag rows.
+  const candidates: ChipDumpFlagCandidate[] = [];
   for (const acc of pairs.values()) {
     if (acc.hands_together < MIN_HANDS_TOGETHER) continue;
     const lossRatio = acc.giver_losses_to_receiver / acc.hands_together;
@@ -153,41 +181,12 @@ export async function antiCheatChipDump(c: Context) {
     const severity = giverWinRateExcludingPair >= 0.5 ? 'critical' : 'high';
 
     for (const playerId of [acc.giver, acc.receiver]) {
-      try {
-        // Round 69 fix: dedupe by (player, flag_type, COUNTERPARTY) so a
-        // multi-target dumper gets a separate flag per receiver. Original
-        // code keyed on (player, flag_type) only — once flagged for the
-        // first pair, all subsequent pairs were silently swallowed until
-        // the first flag was reviewed.
-        const counterparty = playerId === acc.giver ? acc.receiver : acc.giver;
-        const { data: existing } = await supabase
-          .from('anti_cheat_flags')
-          .select('id, reason')
-          .eq('player_id', playerId)
-          .eq('flag_type', 'chip_dump')
-          .eq('status', 'open')
-          .gte('flagged_at', dedupeSince);
-
-        const alreadyFlaggedForThisPair = (existing ?? []).some((row) => {
-          try {
-            const r = JSON.parse(String(row.reason ?? '{}'));
-            return r.counterparty_user_id === counterparty;
-          } catch {
-            return false;
-          }
-        });
-
-        if (alreadyFlaggedForThisPair) {
-          result.flags_skipped_existing += 1;
-          continue;
-        }
-
-        const role = playerId === acc.giver ? 'giver' : 'receiver';
-        if (scanWindow.dryRun) {
-          result.flags_written += 1;
-          continue;
-        }
-        const { error: insErr } = await supabase.from('anti_cheat_flags').insert({
+      const counterparty = playerId === acc.giver ? acc.receiver : acc.giver;
+      const role = playerId === acc.giver ? 'giver' : 'receiver';
+      candidates.push({
+        playerId,
+        counterparty,
+        row: {
           player_id: playerId,
           flag_type: 'chip_dump',
           severity,
@@ -202,15 +201,103 @@ export async function antiCheatChipDump(c: Context) {
             window_hours: WINDOW_HOURS,
           }),
           status: 'open',
-        });
+        },
+      });
+    }
+  }
 
-        if (insErr) {
-          result.errors.push(`insert ${playerId}: ${insErr.message}`);
+  // Batched dedupe SELECT + bulk INSERT (replaces N+1 per-player serial queries).
+  if (candidates.length > 0 && !deadlineHit) {
+    const uniquePlayerIds = [...new Set(candidates.map((cand) => cand.playerId))];
+    // Round 69 fix preserved: dedupe by (player_id, flag_type, counterparty_user_id)
+    // so a multi-target dumper gets a separate flag per receiver.
+    const existingPairs = new Set<string>();
+    const dedupedPlayers = new Set<string>();
+
+    for (let i = 0; i < uniquePlayerIds.length; i += FLAG_BATCH_SIZE) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        deadlineHit = true;
+        break;
+      }
+      const chunk = uniquePlayerIds.slice(i, i + FLAG_BATCH_SIZE);
+      try {
+        const { data: existing, error: dedupeErr } = await withDeadline(
+          supabase
+            .from('anti_cheat_flags')
+            .select('id, player_id, reason')
+            .in('player_id', chunk)
+            .eq('flag_type', 'chip_dump')
+            .eq('status', 'open')
+            .gte('flagged_at', dedupeSince),
+          remainingMs,
+          `anti_cheat_flags chip_dump dedupe (${chunk.length} players)`,
+        );
+        if (dedupeErr) {
+          result.errors.push(`dedupe batch: ${dedupeErr.message}`);
           continue;
         }
-        result.flags_written += 1;
+        for (const pid of chunk) dedupedPlayers.add(pid);
+        for (const row of (existing ?? []) as Array<{ player_id?: string | null; reason?: unknown }>) {
+          if (!row.player_id) continue;
+          try {
+            const parsed = JSON.parse(String(row.reason ?? '{}')) as { counterparty_user_id?: unknown };
+            if (typeof parsed.counterparty_user_id === 'string') {
+              existingPairs.add(`${row.player_id}::${parsed.counterparty_user_id}`);
+            }
+          } catch {
+            // Ignore malformed legacy reason JSON during dedupe lookup.
+          }
+        }
       } catch (err) {
-        result.errors.push(`${playerId}: ${(err as Error).message}`);
+        if (err instanceof DeadlineExceededError) {
+          deadlineHit = true;
+          break;
+        }
+        result.errors.push(`dedupe batch: ${(err as Error).message}`);
+      }
+    }
+
+    const toInsert: ChipDumpFlagCandidate['row'][] = [];
+    for (const cand of candidates) {
+      if (!dedupedPlayers.has(cand.playerId)) continue;
+      const key = `${cand.playerId}::${cand.counterparty}`;
+      if (existingPairs.has(key)) {
+        result.flags_skipped_existing += 1;
+        continue;
+      }
+      existingPairs.add(key);
+      toInsert.push(cand.row);
+    }
+
+    if (scanWindow.dryRun) {
+      result.flags_written += toInsert.length;
+    } else if (toInsert.length > 0 && !deadlineHit) {
+      for (let i = 0; i < toInsert.length; i += FLAG_BATCH_SIZE) {
+        const remainingMs = deadlineAt - Date.now();
+        if (remainingMs <= 0) {
+          deadlineHit = true;
+          break;
+        }
+        const batch = toInsert.slice(i, i + FLAG_BATCH_SIZE);
+        try {
+          const { error: insErr } = await withDeadline(
+            supabase.from('anti_cheat_flags').insert(batch),
+            remainingMs,
+            `anti_cheat_flags chip_dump insert (${batch.length} rows)`,
+          );
+          if (insErr) {
+            result.errors.push(`bulk insert (${batch.length} rows): ${insErr.message}`);
+            continue;
+          }
+          result.flags_written += batch.length;
+        } catch (err) {
+          if (err instanceof DeadlineExceededError) {
+            deadlineHit = true;
+            break;
+          }
+          result.errors.push(`bulk insert (${batch.length} rows): ${(err as Error).message}`);
+        }
       }
     }
   }
@@ -225,8 +312,11 @@ export async function antiCheatChipDump(c: Context) {
     hands_scanned: handsScanned,
     hands_truncated: handsTruncated,
     hit_budget: hitBudget,
-    pages: scanPagesCount,
+    deadline_hit: deadlineHit,
+    page_size: SCAN_PAGE_SIZE,
+    pages: keysetPagesCount,
     cursor_end: cursorEnd,
+    duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,
     ...result,
   });

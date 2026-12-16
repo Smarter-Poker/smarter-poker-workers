@@ -33,7 +33,11 @@ import { getSupabase } from '../lib/supabase.js';
 import { getGrokApiKey, getOptionalGrokApiKey } from '../lib/grok.js';
 
 const EMBED_BATCH_SIZE = 100;
-const THEME_BATCH_SIZE = 50;
+export const THEME_BATCH_SIZE = 50;
+export const THEME_CONCURRENCY = 5;
+export const THEME_DEADLINE_MS = 180_000;
+export const MAX_CONSECUTIVE_XAI_FAILURES = 3;
+export const XAI_THEME_TIMEOUT_MS = 15_000;
 const RETAG_BATCH_SIZE = 500;
 const RETAG_MIN_SHOWN = 10;
 
@@ -174,20 +178,52 @@ const CATEGORY_THEME_FALLBACK: Record<string, string> = {
   icm_chip_ev: 'icm_strategy',
 };
 
-async function classifyThemeViaGrok(question: string, category: string): Promise<string> {
+type GrokThemeOutcome =
+  | { theme: string; usedXai: boolean; xaiFailed: false }
+  | { theme: null; usedXai: true; xaiFailed: true; error: string };
+
+interface ClassifyThemeOptions {
+  apiKey?: string | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+async function classifyThemeViaGrok(
+  question: string,
+  category: string,
+  opts: ClassifyThemeOptions = {},
+): Promise<GrokThemeOutcome> {
   let apiKey: string | undefined;
-  try {
-    apiKey = getOptionalGrokApiKey();
-  } catch (err) {
-    console.warn('[trivia-theme-backfill]', err instanceof Error ? err.message : String(err));
-    return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+  if (opts.apiKey !== undefined) {
+    apiKey = opts.apiKey ?? undefined;
+  } else {
+    try {
+      apiKey = getOptionalGrokApiKey();
+    } catch (err) {
+      console.warn('[trivia-theme-backfill]', err instanceof Error ? err.message : String(err));
+      return { theme: CATEGORY_THEME_FALLBACK[category] ?? 'general', usedXai: false, xaiFailed: false };
+    }
   }
-  if (!apiKey) return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+  if (!apiKey) {
+    return { theme: CATEGORY_THEME_FALLBACK[category] ?? 'general', usedXai: false, xaiFailed: false };
+  }
+  if (opts.signal?.aborted) {
+    return { theme: null, usedXai: true, xaiFailed: true, error: 'aborted' };
+  }
+
+  const ctrl = new AbortController();
+  const effectiveTimeoutMs = Math.min(
+    XAI_THEME_TIMEOUT_MS,
+    Math.max(1, opts.timeoutMs ?? XAI_THEME_TIMEOUT_MS),
+  );
+  const onParentAbort = () => ctrl.abort(opts.signal?.reason);
+  opts.signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => ctrl.abort(new Error(`xAI timeout after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
 
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 15000);
-    const res = await fetch('https://api.x.ai/v1/chat/completions', {
+    const fetchFn = opts.fetchImpl ?? fetch;
+    const res = await fetchFn('https://api.x.ai/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -205,13 +241,18 @@ async function classifyThemeViaGrok(question: string, category: string): Promise
         reasoning_effort: 'low',
       }),
     });
-    clearTimeout(timer);
 
-    if (!res.ok) return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+    if (!res.ok) {
+      return { theme: null, usedXai: true, xaiFailed: true, error: `xAI HTTP ${res.status}` };
+    }
 
-    const data = (await res.json()) as any;
-    const raw: string = data?.choices?.[0]?.message?.content?.trim() ?? '';
-    if (!raw) return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string | null } | null } | null>;
+    };
+    const raw = data?.choices?.[0]?.message?.content?.trim() ?? '';
+    if (!raw) {
+      return { theme: CATEGORY_THEME_FALLBACK[category] ?? 'general', usedXai: true, xaiFailed: false };
+    }
 
     // Sanitise: lowercase, spaces/hyphens → underscores, strip non-alphanum, cap length
     const theme = raw
@@ -219,23 +260,56 @@ async function classifyThemeViaGrok(question: string, category: string): Promise
       .replace(/[\s\-]+/g, '_')
       .replace(/[^a-z0-9_]/g, '')
       .slice(0, 40);
-    return theme || (CATEGORY_THEME_FALLBACK[category] ?? 'general');
-  } catch {
-    return CATEGORY_THEME_FALLBACK[category] ?? 'general';
+    return {
+      theme: theme || (CATEGORY_THEME_FALLBACK[category] ?? 'general'),
+      usedXai: true,
+      xaiFailed: false,
+    };
+  } catch (err) {
+    const reason = ctrl.signal.aborted && ctrl.signal.reason instanceof Error
+      ? ctrl.signal.reason.message
+      : err instanceof Error
+        ? err.message
+        : String(err);
+    return { theme: null, usedXai: true, xaiFailed: true, error: reason };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
+export interface ThemeBackfillDeps {
+  sb?: ReturnType<typeof getSupabase>;
+  now?: () => number;
+  deadlineMs?: number;
+  concurrency?: number;
+  maxConsecutiveXaiFailures?: number;
+  apiKey?: string | null;
+  fetchImpl?: typeof fetch;
+}
+
+export interface ThemeBackfillResult {
+  status: 200 | 500;
+  body: Record<string, unknown>;
+}
+
 /**
- * Classifies `theme` for up to THEME_BATCH_SIZE questions where theme IS NULL.
- * Fast-paths:
- *   det:* subcategory → use the category-level fallback theme (GTO/cash/MTT)
- *   grok:* subcategory → strip prefix and slug-ify as the theme
- * Unknown sources → call Grok-3-mini (reasoning_effort: low) to classify.
- * Fires every 2h at :45 via Open Claw → WORKERS_PREFERRED routing.
+ * Core implementation of `/cron/trivia-theme-backfill` with bounded
+ * concurrency (5), hard wall-clock internal deadline (180s), and a
+ * consecutive xAI failure circuit breaker (3).
  */
-export async function triviaThemeBackfill(c: Context) {
-  const startedAt = new Date().toISOString();
-  const sb = getSupabase();
+export async function runTriviaThemeBackfill(deps: ThemeBackfillDeps = {}): Promise<ThemeBackfillResult> {
+  const now = deps.now ?? Date.now;
+  const startedMs = now();
+  const startedAt = new Date(startedMs).toISOString();
+  const deadlineMs = deps.deadlineMs ?? THEME_DEADLINE_MS;
+  const deadlineAt = startedMs + deadlineMs;
+  const concurrency = Math.max(1, deps.concurrency ?? THEME_CONCURRENCY);
+  const maxConsecutiveXaiFailures = Math.max(
+    1,
+    deps.maxConsecutiveXaiFailures ?? MAX_CONSECUTIVE_XAI_FAILURES,
+  );
+  const sb = deps.sb ?? getSupabase();
 
   const { data: rows, error } = await sb
     .from('trivia_questions')
@@ -244,7 +318,7 @@ export async function triviaThemeBackfill(c: Context) {
     .limit(THEME_BATCH_SIZE);
 
   if (error) {
-    return c.json({ ok: false, error: error.message, started_at: startedAt }, 500);
+    return { status: 500, body: { ok: false, error: error.message, started_at: startedAt } };
   }
 
   const questions = (rows ?? []) as Array<{
@@ -253,63 +327,151 @@ export async function triviaThemeBackfill(c: Context) {
     category: string;
     subcategory: string | null;
   }>;
+
+  let next = 0;
+  let attempted = 0;
   let themed = 0;
   let failed = 0;
+  let xaiFailures = 0;
+  let consecutiveXaiFailures = 0;
+  let deadlineHit = false;
+  let circuitOpen = false;
   const errors: string[] = [];
+  const runController = new AbortController();
 
-  for (const row of questions) {
-    try {
-      let theme: string;
-
-      if (row.subcategory?.startsWith('det:')) {
-        // Deterministic Track A — use category-level fallback
-        theme = CATEGORY_THEME_FALLBACK[row.category] ?? 'gto_strategy';
-      } else if (row.subcategory?.startsWith('grok:')) {
-        // Track B — subcategory text after the prefix is already descriptive
-        const subText = row.subcategory
-          .slice(5)
-          .toLowerCase()
-          .replace(/[\s\-]+/g, '_')
-          .replace(/[^a-z0-9_]/g, '')
-          .slice(0, 40);
-        theme = subText || (CATEGORY_THEME_FALLBACK[row.category] ?? 'general');
-      } else {
-        // Unknown source — classify via Grok
-        theme = await classifyThemeViaGrok(row.question, row.category);
+  const worker = async () => {
+    while (next < questions.length) {
+      if (circuitOpen || deadlineHit) return;
+      const remainingMs = deadlineAt - now();
+      if (remainingMs <= 0) {
+        deadlineHit = true;
+        if (!runController.signal.aborted) {
+          runController.abort(new Error('trivia-theme-backfill deadline exceeded'));
+        }
+        return;
       }
 
-      const { error: upErr } = await sb
-        .from('trivia_questions')
-        .update({ theme })
-        .eq('id', row.id);
+      const row = questions[next++]!;
+      attempted += 1;
 
-      if (upErr) {
-        failed++;
-        errors.push(`${row.id}: update failed — ${upErr.message}`);
-      } else {
-        themed++;
+      try {
+        let theme: string;
+
+        if (row.subcategory?.startsWith('det:')) {
+          // Deterministic Track A — use category-level fallback
+          theme = CATEGORY_THEME_FALLBACK[row.category] ?? 'gto_strategy';
+        } else if (row.subcategory?.startsWith('grok:')) {
+          // Track B — subcategory text after the prefix is already descriptive
+          const subText = row.subcategory
+            .slice(5)
+            .toLowerCase()
+            .replace(/[\s\-]+/g, '_')
+            .replace(/[^a-z0-9_]/g, '')
+            .slice(0, 40);
+          theme = subText || (CATEGORY_THEME_FALLBACK[row.category] ?? 'general');
+        } else {
+          // Unknown source — classify via Grok with bounded timeout + run abort signal
+          const classified = await classifyThemeViaGrok(row.question, row.category, {
+            apiKey: deps.apiKey,
+            timeoutMs: Math.max(1, deadlineAt - now()),
+            signal: runController.signal,
+            fetchImpl: deps.fetchImpl,
+          });
+          if (classified.xaiFailed) {
+            failed += 1;
+            errors.push(`${row.id}: ${classified.error}`);
+            if (deadlineHit || now() >= deadlineAt) {
+              deadlineHit = true;
+              if (!runController.signal.aborted) {
+                runController.abort(new Error('trivia-theme-backfill deadline exceeded'));
+              }
+              return;
+            }
+            xaiFailures += 1;
+            consecutiveXaiFailures += 1;
+            if (consecutiveXaiFailures >= maxConsecutiveXaiFailures && !circuitOpen) {
+              circuitOpen = true;
+              if (!runController.signal.aborted) {
+                runController.abort(new Error('xAI circuit breaker open'));
+              }
+            }
+            continue;
+          }
+          if (classified.usedXai) {
+            consecutiveXaiFailures = 0;
+          }
+          theme = classified.theme;
+        }
+
+        const { error: upErr } = await sb
+          .from('trivia_questions')
+          .update({ theme })
+          .eq('id', row.id);
+
+        if (upErr) {
+          failed += 1;
+          errors.push(`${row.id}: update failed — ${upErr.message}`);
+        } else {
+          themed += 1;
+        }
+      } catch (err) {
+        failed += 1;
+        errors.push(`${row.id}: ${err instanceof Error ? err.message : String(err)}`);
       }
-    } catch (err) {
-      failed++;
-      errors.push(`${row.id}: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  if (questions.length > 0) {
+    const laneCount = Math.min(concurrency, questions.length);
+    await Promise.all(Array.from({ length: laneCount }, worker));
   }
 
-  const { count: remaining } = await sb
-    .from('trivia_questions')
-    .select('*', { count: 'exact', head: true })
-    .is('theme', null);
+  let remaining = 0;
+  try {
+    const { count } = await sb
+      .from('trivia_questions')
+      .select('*', { count: 'exact', head: true })
+      .is('theme', null);
+    remaining = count ?? 0;
+  } catch {
+    remaining = Math.max(0, questions.length - themed);
+  }
 
-  return c.json({
-    ok: failed === 0,
-    started_at: startedAt,
-    completed_at: new Date().toISOString(),
-    scanned: questions.length,
-    themed,
-    failed,
-    remaining_unthemed: remaining ?? 0,
-    errors: errors.slice(0, 10),
-  });
+  const completedMs = now();
+  return {
+    status: 200,
+    body: {
+      ok: failed === 0 && !circuitOpen,
+      started_at: startedAt,
+      completed_at: new Date(completedMs).toISOString(),
+      scanned: questions.length,
+      attempted,
+      not_attempted: questions.length - attempted,
+      themed,
+      failed,
+      xai_failures: xaiFailures,
+      deadline_hit: deadlineHit,
+      circuit_open: circuitOpen,
+      remaining_unthemed: remaining,
+      duration_ms: completedMs - startedMs,
+      errors: errors.slice(0, 10),
+    },
+  };
+}
+
+/**
+ * Classifies `theme` for up to THEME_BATCH_SIZE questions where theme IS NULL.
+ * Fast-paths:
+ *   det:* subcategory → use the category-level fallback theme (GTO/cash/MTT)
+ *   grok:* subcategory → strip prefix and slug-ify as the theme
+ * Unknown sources → call Grok-3-mini (reasoning_effort: low) to classify,
+ * with bounded concurrency (5), 180s internal deadline, and a 3-consecutive
+ * xAI failure circuit breaker.
+ * Fires every 2h at :45 via Open Claw → WORKERS_PREFERRED routing.
+ */
+export async function triviaThemeBackfill(c: Context) {
+  const { status, body } = await runTriviaThemeBackfill();
+  return c.json(body, status);
 }
 
 // ─── Player Retag ─────────────────────────────────────────────────────────
