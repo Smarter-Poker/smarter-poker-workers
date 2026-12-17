@@ -45,13 +45,15 @@ describe('hand_history keyset pagination & SQL RPC detector law', () => {
     );
   });
 
-  it('pins anti-cheat-chip-dump and anti-cheat-bot-timing to their Postgres RPCs and forbids raw PostgREST hand_history paging', () => {
+  it('pins anti-cheat-chip-dump and anti-cheat-bot-timing to their Postgres RPCs with >30s RPC timeout client and forbids raw PostgREST hand_history paging', () => {
     const chipDumpSrc = readFileSync(join(ROUTES_DIR, 'anti-cheat-chip-dump.ts'), 'utf8');
     expect(chipDumpSrc).toMatch(/\.rpc\(\s*['"]detect_chip_dump_v1['"]/);
+    expect(chipDumpSrc).toMatch(/getSupabaseWithTimeout\(\s*RPC_DEADLINE_MS\s*\)/);
     expect(chipDumpSrc).not.toMatch(/\.from\(\s*['"]hand_history['"]\s*\)/);
 
     const botTimingSrc = readFileSync(join(ROUTES_DIR, 'anti-cheat-bot-timing.ts'), 'utf8');
     expect(botTimingSrc).toMatch(/\.rpc\(\s*['"]detect_bot_timing_v1['"]/);
+    expect(botTimingSrc).toMatch(/getSupabaseWithTimeout\(\s*RPC_DEADLINE_MS\s*\)/);
     expect(botTimingSrc).not.toMatch(/\.from\(\s*['"]hand_history['"]\s*\)/);
   });
 });
