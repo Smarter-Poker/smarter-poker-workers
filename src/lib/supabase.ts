@@ -9,6 +9,7 @@ import { inspectEnvValueHygiene } from './envHygiene.js';
 import { resolveSupabaseSecretKey } from './supabaseSecretKey.js';
 
 let cached: SupabaseClient | null = null;
+const cachedByTimeout = new Map<number, SupabaseClient>();
 
 /**
  * Per-request ceiling for every PostgREST call this process makes.
@@ -35,6 +36,14 @@ let cached: SupabaseClient | null = null;
  * loud failure, which is the whole point; it is not a recovery.
  */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+/**
+ * Upper bound for explicit per-client RPC timeouts (e.g. analytical SQL RPCs
+ * whose Postgres `statement_timeout = '30s'` runs 23-24s on cold TOAST reads).
+ * Keeps client HTTP timeout safely above the DB statement_timeout so Postgres
+ * fails cleanly before TCP disconnect while staying well under the 120s cron
+ * dispatcher ceiling.
+ */
+export const MAX_RPC_REQUEST_TIMEOUT_MS = 45_000;
 
 /**
  * Read at CALL time, not at import time. A constant evaluated when the module
@@ -47,14 +56,21 @@ function requestTimeoutMs(): number {
   return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_REQUEST_TIMEOUT_MS;
 }
 
+export function clampRpcTimeoutMs(timeoutMs: number): number {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return DEFAULT_REQUEST_TIMEOUT_MS;
+  return Math.min(Math.max(Math.round(timeoutMs), 1), MAX_RPC_REQUEST_TIMEOUT_MS);
+}
+
 type FetchInput = Parameters<typeof fetch>[0];
 
 export async function fetchWithTimeout(
   input: FetchInput,
   init?: RequestInit,
   fetchImpl: typeof fetch = fetch,
+  timeoutMsOverride?: number,
 ): Promise<Response> {
-  const ms = requestTimeoutMs();
+  const ms =
+    timeoutMsOverride !== undefined ? clampRpcTimeoutMs(timeoutMsOverride) : requestTimeoutMs();
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -87,11 +103,10 @@ export async function fetchWithTimeout(
 
 export function resetSupabaseForTest(): void {
   cached = null;
+  cachedByTimeout.clear();
 }
 
-export function getSupabase(): SupabaseClient {
-  if (cached) return cached;
-
+function resolveValidatedSupabaseConfig(): { url: string; key: string } {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL;
   // This app's own named secret key is preferred (lib/supabaseSecretKey.ts).
   const key = resolveSupabaseSecretKey(process.env).key;
@@ -113,10 +128,36 @@ export function getSupabase(): SupabaseClient {
   if (keyIssues.length > 0) {
     throw new Error(`[supabase] Supabase server key is malformed (${keyIssues.join(',')})`);
   }
+  return { url, key };
+}
 
+export function getSupabase(): SupabaseClient {
+  if (cached) return cached;
+  const { url, key } = resolveValidatedSupabaseConfig();
   cached = createClient(url, key, {
     auth: { persistSession: false, autoRefreshToken: false },
     global: { fetch: fetchWithTimeout },
   });
   return cached;
+}
+
+/**
+ * Returns a cached service-role Supabase client whose per-request HTTP abort
+ * ceiling is explicitly set to `clampRpcTimeoutMs(timeoutMs)` (capped at
+ * `MAX_RPC_REQUEST_TIMEOUT_MS`). Use for read-only analytical SQL RPCs whose
+ * Postgres `statement_timeout` exceeds `DEFAULT_REQUEST_TIMEOUT_MS` (20s).
+ */
+export function getSupabaseWithTimeout(timeoutMs: number): SupabaseClient {
+  const clamped = clampRpcTimeoutMs(timeoutMs);
+  const existing = cachedByTimeout.get(clamped);
+  if (existing) return existing;
+  const { url, key } = resolveValidatedSupabaseConfig();
+  const client = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+    global: {
+      fetch: (input, init) => fetchWithTimeout(input, init, fetch, clamped),
+    },
+  });
+  cachedByTimeout.set(clamped, client);
+  return client;
 }

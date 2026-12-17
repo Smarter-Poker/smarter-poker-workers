@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { fetchWithTimeout, getSupabase, resetSupabaseForTest } from './supabase.js';
+import {
+  clampRpcTimeoutMs,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  fetchWithTimeout,
+  getSupabase,
+  getSupabaseWithTimeout,
+  MAX_RPC_REQUEST_TIMEOUT_MS,
+  resetSupabaseForTest,
+} from './supabase.js';
 
 describe('fetchWithTimeout signal composition (incident e1f466ec)', () => {
   const savedTimeout = process.env.SUPABASE_REQUEST_TIMEOUT_MS;
@@ -61,6 +69,35 @@ describe('fetchWithTimeout signal composition (incident e1f466ec)', () => {
       'supabase request exceeded 25ms and was aborted: https://db.example.test/rest/v1/rpc/trivia_tournament_scheduler_tick',
     );
   });
+
+  it('honors explicit per-RPC timeout overrides and clamps them at MAX_RPC_REQUEST_TIMEOUT_MS', async () => {
+    expect(DEFAULT_REQUEST_TIMEOUT_MS).toBe(20_000);
+    expect(MAX_RPC_REQUEST_TIMEOUT_MS).toBe(45_000);
+    expect(clampRpcTimeoutMs(35_000)).toBe(35_000);
+    expect(clampRpcTimeoutMs(120_000)).toBe(45_000);
+    expect(clampRpcTimeoutMs(0)).toBe(20_000);
+
+    process.env.SUPABASE_REQUEST_TIMEOUT_MS = '20000';
+    const fakeFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        }, { once: true });
+      });
+
+    await expect(
+      fetchWithTimeout(
+        'https://db.example.test/rest/v1/rpc/detect_chip_dump_v1',
+        undefined,
+        fakeFetch,
+        30,
+      ),
+    ).rejects.toThrow(
+      'supabase request exceeded 30ms and was aborted: https://db.example.test/rest/v1/rpc/detect_chip_dump_v1',
+    );
+  });
 });
 
 describe('getSupabase fail-closed env validation', () => {
@@ -89,5 +126,6 @@ describe('getSupabase fail-closed env validation', () => {
 
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'k'.repeat(24) + '\\n';
     expect(() => getSupabase()).toThrow(/malformed \(trailing_escaped_newline\)/);
+    expect(() => getSupabaseWithTimeout(35_000)).toThrow(/malformed \(trailing_escaped_newline\)/);
   });
 });

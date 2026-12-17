@@ -27,7 +27,7 @@
  * Auth: /cron/* middleware chain.
  */
 import type { Context } from 'hono';
-import { getSupabase } from '../lib/supabase.js';
+import { getSupabase, getSupabaseWithTimeout } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
 import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
 
@@ -90,8 +90,9 @@ export async function antiCheatBotTiming(c: Context) {
   let deadlineHit = false;
   try {
     const remainingForRpc = Math.max(0, deadlineAt - Date.now());
+    const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
     const { data, error: rpcErr } = await withDeadline(
-      supabase.rpc('detect_bot_timing_v1', {
+      rpcClient.rpc('detect_bot_timing_v1', {
         p_since: since,
         p_until: until,
         p_max_hands: MAX_SCAN_HANDS,

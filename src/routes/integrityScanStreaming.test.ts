@@ -1,19 +1,24 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import type { Context } from 'hono';
-import { getSupabase } from '../lib/supabase.js';
+import { getSupabase, getSupabaseWithTimeout } from '../lib/supabase.js';
 import { resolveScanWindow } from '../lib/scanWindow.js';
 import {
   DEADLINE_MS as BOT_TIMING_DEADLINE_MS,
   MAX_SCAN_HANDS as BOT_TIMING_MAX_HANDS,
+  RPC_DEADLINE_MS as BOT_TIMING_RPC_DEADLINE_MS,
   antiCheatBotTiming,
 } from './anti-cheat-bot-timing.js';
 import {
   DEADLINE_MS as CHIP_DUMP_DEADLINE_MS,
   MAX_SCAN_HANDS as CHIP_DUMP_MAX_HANDS,
+  RPC_DEADLINE_MS as CHIP_DUMP_RPC_DEADLINE_MS,
   antiCheatChipDump,
 } from './anti-cheat-chip-dump.js';
 
-vi.mock('../lib/supabase.js', () => ({ getSupabase: vi.fn() }));
+vi.mock('../lib/supabase.js', () => ({
+  getSupabase: vi.fn(),
+  getSupabaseWithTimeout: vi.fn(),
+}));
 vi.mock('../lib/scanWindow.js', () => ({
   resolveScanWindow: vi.fn(),
   dedupeSinceFor: () => new Date('2026-09-12T00:00:00Z'),
@@ -85,7 +90,9 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
     return query;
   };
 
-  vi.mocked(getSupabase).mockReturnValue({ rpc, from } as unknown as ReturnType<typeof getSupabase>);
+  const client = { rpc, from } as unknown as ReturnType<typeof getSupabase>;
+  vi.mocked(getSupabase).mockReturnValue(client);
+  vi.mocked(getSupabaseWithTimeout).mockReturnValue(client);
   return {
     calls,
     flags,
@@ -189,11 +196,15 @@ describe.each([
 ] as const)(
   '%s SQL-RPC route',
   (_name, handler, rpcName, flagCount, expectedMaxHands, expectedDeadlineMs, singleRowFactory, multiRowFactory) => {
-    it('calls its Postgres RPC once, batches dedupe/insert, and preserves response contract', async () => {
+    it('calls its Postgres RPC once via getSupabaseWithTimeout(>30s), batches dedupe/insert, and preserves response contract', async () => {
       expect(expectedDeadlineMs).toBe(90_000);
+      expect(CHIP_DUMP_RPC_DEADLINE_MS).toBeGreaterThan(30_000);
+      expect(BOT_TIMING_RPC_DEADLINE_MS).toBeGreaterThan(30_000);
       const db = rpcDbFixture({ rpcName, rpcRows: singleRowFactory() });
       const c = makeContext();
       await handler(c);
+
+      expect(getSupabaseWithTimeout).toHaveBeenCalledWith(35_000);
 
       expect(db.calls).toContainEqual([
         'rpc',
