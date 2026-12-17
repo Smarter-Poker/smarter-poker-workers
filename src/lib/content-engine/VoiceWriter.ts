@@ -104,6 +104,14 @@ export interface ModelAttemptContext {
 
 const MAX_DRAFTS = 6;
 
+function withOptionalAbortSignal<Q>(query: Q, signal?: AbortSignal): Q {
+  if (!signal) return query;
+  const maybeAbortable = query as { abortSignal?: (s: AbortSignal) => Q };
+  return typeof maybeAbortable.abortSignal === 'function'
+    ? maybeAbortable.abortSignal(signal)
+    : query;
+}
+
 /**
  * Draft, check, redraft. Shared by captions and comments so both obey the
  * same two gates.
@@ -118,6 +126,7 @@ async function writeGated(
   preferred?: { text: string; relevance: number; grounding: string[]; semanticKey?: string; skip?: undefined },
   maxDrafts = MAX_DRAFTS,
   videoCaption = false,
+  signal?: AbortSignal,
 ): Promise<Omit<WrittenText, 'brief' | 'style'>> {
   let best: { text: string; relevance: number; grounding: string[]; semanticKey?: string } | null = null;
   let attempts = 0;
@@ -129,8 +138,21 @@ async function writeGated(
   const refusedMeanings = new Set<string>();
   const refusedPhrases = new Set<string>();
 
+  const deadlineResult = (): Omit<WrittenText, 'brief' | 'style'> => ({
+    text: '',
+    relevance: 0,
+    grounding: [],
+    attempts,
+    belowFloor: false,
+    stale: false,
+    skipReason: 'deadline',
+  });
+
+  if (signal?.aborted) return deadlineResult();
+
   const totalDrafts = maxDrafts + (preferred ? 1 : 0);
   for (let i = 0; i < totalDrafts; i++) {
+    if (signal?.aborted) return deadlineResult();
     attempts = i + 1;
     const draft = preferred && i === 0 ? preferred : make(String(i - (preferred ? 1 : 0)));
     // The composer refused on purpose (a reply with nothing to answer). The
@@ -147,7 +169,10 @@ async function writeGated(
       echoed++;
       continue;
     }
-    if (draft.semanticKey && postId && await phraseUsedOnPost(draft.semanticKey, postId)) continue;
+    if (draft.semanticKey && postId) {
+      if (await phraseUsedOnPost(draft.semanticKey, postId)) continue;
+      if (signal?.aborted) return deadlineResult();
+    }
     if (draft.semanticKey && !postId) {
       if (videoCaption) {
         if (refusedMeanings.has(draft.semanticKey)) continue;
@@ -155,26 +180,37 @@ async function writeGated(
         // restriction first: exhausted legacy pools then avoid unnecessary
         // semantic-table round trips as well as duplicate draft checks.
         const legacy = await phraseUseStatus(draft.semanticKey, horseId);
+        if (signal?.aborted) return deadlineResult();
         if (legacy !== 'unused') {
           if (legacy === 'used') refusedMeanings.add(draft.semanticKey);
           continue;
         }
         const canonical = await videoSemanticUseStatus(draft.semanticKey, horseId);
+        if (signal?.aborted) return deadlineResult();
         if (canonical !== 'unused') {
           if (canonical === 'used') refusedMeanings.add(draft.semanticKey);
           continue;
         }
-      } else if (await phraseRecentlyUsed(draft.semanticKey, horseId)) continue;
+      } else {
+        const used = await phraseRecentlyUsed(draft.semanticKey, horseId);
+        if (signal?.aborted) return deadlineResult();
+        if (used) continue;
+      }
     }
     const norm = normalizePhrase(draft.text);
     if (videoCaption) {
       if (refusedPhrases.has(norm)) continue;
       const status = await phraseUseStatus(norm, horseId);
+      if (signal?.aborted) return deadlineResult();
       if (status !== 'unused') {
         if (status === 'used') refusedPhrases.add(norm);
         continue;
       }
-    } else if (await phraseRecentlyUsed(norm, horseId)) continue;
+    } else {
+      const used = await phraseRecentlyUsed(norm, horseId);
+      if (signal?.aborted) return deadlineResult();
+      if (used) continue;
+    }
 
     sawFresh = true;
     return {
@@ -446,14 +482,20 @@ export async function writeGrounded(
  * concepts and wrote them down; a commenter should read that rather than
  * guess from the sentence above it.
  */
-export async function loadBrief(postId: string | undefined): Promise<PostBrief | null> {
-  if (!postId) return null;
+export async function loadBrief(
+  postId: string | undefined,
+  signal?: AbortSignal,
+): Promise<PostBrief | null> {
+  if (!postId || signal?.aborted) return null;
   try {
-    const { data, error } = await getSupabase()
-      .from('post_briefs')
-      .select('*')
-      .eq('post_id', postId)
-      .maybeSingle();
+    const query = withOptionalAbortSignal(
+      getSupabase()
+        .from('post_briefs')
+        .select('*')
+        .eq('post_id', postId),
+      signal,
+    );
+    const { data, error } = await query.maybeSingle();
     if (error || !data) return null;
     const row = data as Record<string, unknown>;
     const storedTitle = (row.title as string) ?? '';
@@ -519,7 +561,7 @@ export async function writeComment(
       skipReason: 'deadline',
     };
   }
-  const stored = await loadBrief(post.postId);
+  const stored = await loadBrief(post.postId, signal);
   const brief = stored ?? briefForPost(post);
   if (signal?.aborted) {
     return {
@@ -539,7 +581,21 @@ export async function writeComment(
   // comments under it. 13 of 35 harness comments restated a sentence of the
   // caption they sat under (p2-voice-c, 2026-09-21). If the thread cannot be
   // read we cannot prove the comment is new, so the horse stays quiet (fail closed).
-  const said = await sentencesSaidOn(post);
+  const said = await sentencesSaidOn(post, signal);
+  if (signal?.aborted) {
+    return {
+      text: '',
+      relevance: 0,
+      grounding: [],
+      attempts: 0,
+      belowFloor: false,
+      stale: false,
+      brief,
+      style,
+      briefWasStored: Boolean(stored),
+      skipReason: 'deadline',
+    };
+  }
   if (!said) {
     return {
       text: '',
@@ -561,6 +617,10 @@ export async function writeComment(
     horse.profile_id,
     post.postId,
     (text) => sentenceKeys(text).some((k) => said.has(k)),
+    undefined,
+    MAX_DRAFTS,
+    false,
+    signal,
   );
   return { ...core, brief, style, briefWasStored: Boolean(stored) };
 }
@@ -578,22 +638,27 @@ export const THREAD_READ_LIMIT = 500;
  * Sentence keys of the post caption and up to THREAD_READ_LIMIT most recent
  * comments on the post, or null when the thread cannot be read (fail closed).
  */
-async function sentencesSaidOn(post: BriefSource): Promise<Set<string> | null> {
+async function sentencesSaidOn(post: BriefSource, signal?: AbortSignal): Promise<Set<string> | null> {
+  if (signal?.aborted) return null;
   const said = new Set<string>(sentenceKeys(post.content ?? ''));
   if (!post.postId) return said;
   try {
     const supa = getSupabase();
-    const { data, error } = await supa
-      .from('social_comments')
-      .select('content')
-      .eq('post_id', post.postId)
-      .order('created_at', { ascending: false })
-      .limit(THREAD_READ_LIMIT);
-    if (error) {
-      console.warn('[voice] thread read failed:', error.message);
+    const query = withOptionalAbortSignal(
+      supa
+        .from('social_comments')
+        .select('content')
+        .eq('post_id', post.postId)
+        .order('created_at', { ascending: false })
+        .limit(THREAD_READ_LIMIT),
+      signal,
+    );
+    const { data, error } = await query;
+    if (error || !Array.isArray(data)) {
+      console.warn('[voice] thread read failed:', error?.message ?? 'malformed thread response');
       return null;
     }
-    const rows = (data ?? []) as Array<{ content?: string | null }>;
+    const rows = data as Array<{ content?: string | null }>;
     for (const row of rows) for (const k of sentenceKeys(row.content ?? '')) said.add(k);
     return said;
   } catch (e) {
@@ -608,15 +673,50 @@ export async function writeReply(
   post: BriefSource,
   incoming: string,
   reason: 'addressed' | 'question' | 'disagreement',
+  signal?: AbortSignal,
 ): Promise<WrittenText> {
-  const stored = await loadBrief(post.postId);
-  const brief = stored ?? briefForPost(post);
   const style = styleSheetFor(horse.profile_id);
+  if (signal?.aborted) {
+    return {
+      text: '',
+      relevance: 0,
+      grounding: [],
+      attempts: 0,
+      belowFloor: false,
+      stale: false,
+      brief: briefForPost(post),
+      style,
+      briefWasStored: false,
+      skipReason: 'deadline',
+    };
+  }
+  const stored = await loadBrief(post.postId, signal);
+  const brief = stored ?? briefForPost(post);
+  if (signal?.aborted) {
+    return {
+      text: '',
+      relevance: 0,
+      grounding: [],
+      attempts: 0,
+      belowFloor: false,
+      stale: false,
+      brief,
+      style,
+      briefWasStored: Boolean(stored),
+      skipReason: 'deadline',
+    };
+  }
   const core = await writeGated(
     (variant) => composeReply(brief, style, incoming, reason, variant),
     brief,
     style,
     horse.profile_id,
+    undefined,
+    undefined,
+    undefined,
+    MAX_DRAFTS,
+    false,
+    signal,
   );
   return { ...core, brief, style, briefWasStored: Boolean(stored) };
 }
@@ -716,16 +816,28 @@ export async function recordThreadTurn(input: {
  * without anybody remembering to run a backfill - the same pattern
  * fn_socialize_horse uses for identity.
  */
+export interface SyncStyleSheetsOptions {
+  deadlineAt?: number;
+  signal?: AbortSignal;
+  now?: () => number;
+}
+
 export async function syncStyleSheets(
   fleet: Array<{ profile_id: string; personality?: unknown }>,
   limit = 60,
+  opts: SyncStyleSheetsOptions = {},
 ): Promise<{ checked: number; updated: number }> {
   let updated = 0;
   let checked = 0;
   const supa = getSupabase();
+  const now = opts.now ?? Date.now;
+  const deadlineAt = opts.deadlineAt;
+  const signal = opts.signal;
 
   for (const horse of fleet) {
     if (updated >= limit) break;
+    if (signal?.aborted) break;
+    if (deadlineAt !== undefined && now() >= deadlineAt) break;
     checked++;
     const sheet = styleSheetFor(horse.profile_id);
     const want = styleId(sheet);
@@ -736,11 +848,15 @@ export async function syncStyleSheets(
     if (current?.style?.style_id === want && current.style.caption?.version === caption.version) continue;
 
     try {
-      const { data: row, error: readError } = await supa
-        .from('content_authors')
-        .select('personality')
-        .eq('profile_id', horse.profile_id)
-        .maybeSingle();
+      const readQuery = withOptionalAbortSignal(
+        supa
+          .from('content_authors')
+          .select('personality')
+          .eq('profile_id', horse.profile_id),
+        signal,
+      );
+      const { data: row, error: readError } = await readQuery.maybeSingle();
+      if (signal?.aborted || (deadlineAt !== undefined && now() >= deadlineAt)) break;
       if (readError || !row) {
         console.warn('[voice] style sync read failed:', readError?.message ?? 'content author not found');
         continue;
@@ -758,6 +874,7 @@ export async function syncStyleSheets(
       }
       updated++;
     } catch (e) {
+      if (signal?.aborted) break;
       console.warn('[voice] style sync threw:', e instanceof Error ? e.message : e);
     }
   }

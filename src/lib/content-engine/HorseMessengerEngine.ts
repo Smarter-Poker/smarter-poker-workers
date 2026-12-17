@@ -109,10 +109,16 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean;
                 .order('created_at', { ascending: false })
                 .order('id', { ascending: false }),
             RECENT_MESSAGES_MAX,
+            undefined,
+            signal,
         );
         if (truncated) bump(skips, 'messages_truncated');
         humanMsgs = rows.filter(m => !horseIdSet.has(m.sender_id)); // Only messages FROM humans
     } catch (e) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { replied: 0, skip_reasons: skips };
+        }
         console.warn('[HorseMessenger] recent messages unreadable; skipping:', e instanceof Error ? e.message : e);
         return { replied: 0, skip_reasons: { messages_unreadable: 1 } };
     }
@@ -182,6 +188,8 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean;
                     .order('created_at', { ascending: true })
                     .order('id', { ascending: true }),
                 CONVERSATION_MAX,
+                undefined,
+                signal,
             );
             if (truncated) {
                 bump(skips, 'conversation_truncated');
@@ -189,6 +197,10 @@ export async function processDirectMessages(options: { repliesEnabled?: boolean;
             }
             history = rows;
         } catch {
+            if (signal?.aborted) {
+                bump(skips, 'deadline');
+                break;
+            }
             bump(skips, 'conversation_unreadable');
             continue;
         }

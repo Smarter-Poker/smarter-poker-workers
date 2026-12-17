@@ -63,4 +63,25 @@ describe('stored caption blueprint version synchronization',()=>{
   expect(warning).toHaveBeenCalledWith('[voice] style sync read failed:',message);
   warning.mockRestore();
  });
+ it('stops cleanly between horses when deadlineAt elapses or AbortSignal aborts',async()=>{
+  let clock=1_000;
+  mocks.write.mockImplementation(async()=>{
+   clock+=500;
+   return {error:null};
+  });
+  const ids=['horse-1','horse-2','horse-3','horse-4'].map(profile_id=>({profile_id}));
+  const byDeadline=await syncStyleSheets(ids,60,{deadlineAt:2_000,now:()=>clock});
+  expect(byDeadline).toEqual({checked:2,updated:2});
+  expect(mocks.update).toHaveBeenCalledTimes(2);
+
+  mocks.update.mockClear();
+  const ctrl=new AbortController();
+  mocks.write.mockImplementationOnce(async()=>{
+   ctrl.abort();
+   return {error:null};
+  });
+  const bySignal=await syncStyleSheets(ids,60,{signal:ctrl.signal});
+  expect(bySignal).toEqual({checked:1,updated:1});
+  expect(mocks.update).toHaveBeenCalledTimes(1);
+ });
 });

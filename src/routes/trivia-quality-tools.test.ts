@@ -179,11 +179,13 @@ describe('/cron/trivia-theme-backfill hardening', () => {
       fetchImpl,
     });
 
-    expect(status).toBe(200);
+    expect(status).toBe(503);
     expect(body).toMatchObject({
       ok: false,
       scanned: 50,
       themed: 0,
+      failed: MAX_CONSECUTIVE_XAI_FAILURES,
+      xai_failures: MAX_CONSECUTIVE_XAI_FAILURES,
       circuit_open: true,
       deadline_hit: false,
     });
@@ -215,7 +217,7 @@ describe('/cron/trivia-theme-backfill hardening', () => {
       concurrency: 1,
     });
 
-    expect(status).toBe(200);
+    expect(status).toBe(503);
     expect(fetchImpl).toHaveBeenCalledTimes(6);
     expect(updates).toHaveLength(2);
     expect(body).toMatchObject({
@@ -249,5 +251,93 @@ describe('/cron/trivia-theme-backfill hardening', () => {
     });
 
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('aborts in-flight siblings when 3 failures trip the circuit breaker without inflating failed/xai_failures past 3 and returns HTTP 503', async () => {
+    const { sb, updates } = makeSupabaseMock(makeQuestions(12));
+    let started = 0;
+    const siblingAborted: boolean[] = [];
+
+    const fetchImpl = vi.fn((_input: unknown, init?: RequestInit) => {
+      started += 1;
+      const idx = started;
+      // First 3 lanes fail with HTTP 503; lanes 4 and 5 stay in-flight until aborted by the circuit breaker.
+      if (idx <= 3) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(new Response('upstream unavailable', { status: 503 })), 5);
+        });
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            siblingAborted.push(true);
+            reject(init.signal?.reason ?? new Error('aborted'));
+          },
+          { once: true },
+        );
+      });
+    }) as unknown as typeof fetch;
+
+    const { status, body } = await runTriviaThemeBackfill({
+      sb,
+      apiKey: 'xai-test-key',
+      fetchImpl,
+      concurrency: 5,
+    });
+
+    expect(status).toBe(503);
+    // Lanes 4-5 (plus any replacement calls claimed by lanes 1-2 before lane 3 trips the breaker)
+    // are aborted via runController without inflating failed or xai_failures past 3.
+    expect(siblingAborted.length).toBeGreaterThanOrEqual(2);
+    expect(updates).toHaveLength(0);
+    expect(body).toMatchObject({
+      ok: false,
+      circuit_open: true,
+      deadline_hit: false,
+      failed: 3,
+      xai_failures: 3,
+    });
+  });
+
+  it('keeps ok: true and HTTP 200 when a clean deadline expires during an in-flight xAI call', async () => {
+    const { sb, updates } = makeSupabaseMock(makeQuestions(6));
+    let call = 0;
+    const fetchImpl = vi.fn((_input: unknown, init?: RequestInit) => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<Response>((resolve) => {
+          setTimeout(() => resolve(okResponse('poker_rules')), 15);
+        });
+      }
+      // Second call runs longer than the remaining run deadline and gets timed out by the clamped deadline.
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('timeout')),
+          { once: true },
+        );
+      });
+    }) as unknown as typeof fetch;
+
+    const { status, body } = await runTriviaThemeBackfill({
+      sb,
+      apiKey: 'xai-test-key',
+      fetchImpl,
+      deadlineMs: 50,
+      concurrency: 1,
+    });
+
+    expect(status).toBe(200);
+    expect(updates).toHaveLength(1);
+    expect(body).toMatchObject({
+      ok: true,
+      themed: 1,
+      failed: 0,
+      xai_failures: 0,
+      deadline_hit: true,
+      circuit_open: false,
+      errors: [],
+    });
   });
 });

@@ -255,8 +255,14 @@ describe('reliability controller twin-event resolution law', () => {
       },
     );
 
-    const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: unknown, init?: RequestInit) => {
       if (init?.method && init.method !== 'GET') return new Response('{}', { status: 405 });
+      if (String(url).includes('/api/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', commitSha: 'aca9e1063f944cdc484f' }),
+          { status: 200 },
+        );
+      }
       return new Response(
         JSON.stringify({
           deployments: [
@@ -291,7 +297,18 @@ describe('reliability controller twin-event resolution law', () => {
 
     const first = await app.request('/cron/deploy-error-poll');
     expect(first.status).toBe(200);
-    expect(await first.json()).toMatchObject({ action: 'ok', latestSha: 'aca9e1063', resolvedAlerts: 2 });
+    expect(await first.json()).toMatchObject({
+      action: 'ok',
+      latestSha: 'aca9e1063',
+      resolvedAlerts: 2,
+      verified_recovery: {
+        health_verified: true,
+        commit_sha: 'aca9e1063f944cdc484f',
+        deployment_id: 'dpl_aca9e106',
+        health_status: 'ok',
+        health_commit_match: true,
+      },
+    });
 
     const resolvedCalls = state.rpcCalls.filter((c) => c.p_status === 'resolved');
     expect(resolvedCalls).toHaveLength(2);
@@ -302,15 +319,23 @@ describe('reliability controller twin-event resolution law', () => {
       expect(match!.p_alertname).toBe('VercelDeploymentFailed');
       expect(match!.p_severity).toBe('info');
       expect((match!.p_payload as Record<string, unknown>).successorDeploymentId).toBe('dpl_aca9e106');
+      expect((match!.p_payload as Record<string, unknown>).verified_recovery).toMatchObject({
+        health_verified: true,
+        commit_sha: 'aca9e1063f944cdc484f',
+        deployment_id: 'dpl_aca9e106',
+        health_status: 'ok',
+        health_commit_match: true,
+      });
     }
 
-    // Second poll must emit ZERO additional resolved writes.
+    // Second poll must emit ZERO additional resolved writes and skip /api/health.
     const callsAfterFirst = state.rpcCalls.length;
     const second = await app.request('/cron/deploy-error-poll');
     expect(second.status).toBe(200);
     expect(await second.json()).toMatchObject({ action: 'ok', resolvedAlerts: 0 });
     expect(state.rpcCalls.length).toBe(callsAfterFirst);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // Poll 1: 1 Vercel GET + 1 memoized /api/health GET; Poll 2: 1 Vercel GET only.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('deploy-error-poll fires for a BLOCKED main deployment, resolves it cleanly when a newer READY supersedes it, and stays idempotent', async () => {
@@ -320,8 +345,14 @@ describe('reliability controller twin-event resolution law', () => {
     const expectedFiringKey = operationalEventKey(blockedId, 'Vercel Deployment Failed');
     let phase: 'blocked' | 'ready' | 'ready_with_queued' = 'blocked';
 
-    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown, init?: RequestInit) => {
       if (init?.method && init.method !== 'GET') return new Response('{}', { status: 405 });
+      if (String(url).includes('/api/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', commitSha: '9999cccc8888dddd' }),
+          { status: 200 },
+        );
+      }
       if (phase === 'blocked') {
         return new Response(JSON.stringify({
           deployments: [
@@ -468,12 +499,20 @@ describe('reliability controller twin-event resolution law', () => {
       },
     );
 
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
-      deployments: [
-        { uid: 'dpl_ready', state: 'READY', createdAt: now - 10_000, meta: { githubCommitRef: 'main', githubCommitSha: '1234567890ab' } },
-        { uid: 'dpl_autofix', state: 'ERROR', createdAt: now - 90_000, meta: { githubCommitRef: 'main', githubCommitSha: 'fedcba098765' } },
-      ],
-    }), { status: 200 })));
+    vi.stubGlobal('fetch', vi.fn(async (url: unknown) => {
+      if (String(url).includes('/api/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', commitSha: '1234567890ab' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({
+        deployments: [
+          { uid: 'dpl_ready', state: 'READY', createdAt: now - 10_000, meta: { githubCommitRef: 'main', githubCommitSha: '1234567890ab' } },
+          { uid: 'dpl_autofix', state: 'ERROR', createdAt: now - 90_000, meta: { githubCommitRef: 'main', githubCommitSha: 'fedcba098765' } },
+        ],
+      }), { status: 200 });
+    }));
 
     const app = new Hono();
     app.get('/cron/deploy-error-poll', deployErrorPoll);

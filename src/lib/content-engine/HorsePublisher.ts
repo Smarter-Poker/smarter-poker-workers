@@ -80,8 +80,12 @@ import {
   balancedVideoPriority,
   balancedVideoTypes,
   canPublishQuoteCardVideo,
+  commitQuoteCardSlot,
   isQuoteCardVideoClip,
   readRecentVideoContext,
+  releaseQuoteCardSlot,
+  tryReserveQuoteCardSlot,
+  type QuoteCardRunState,
   type RecentVideoContext,
 } from './VideoFeedBalance.js';
 import { readHorseVideoPublicationEvidence, type PublicationEvidence } from './PublicationEvidence.js';
@@ -155,7 +159,7 @@ export interface SharedHorseVideoSupply {
   /** Status of the initial durable recent-video feed read (fail-closed for quote-card spacing). */
   recentStatus?: 'ok' | 'unknown';
   /** Shared mutable run-local counter capping quote-card videos to at most 1 per run. */
-  quoteCardRunState?: { posted: number };
+  quoteCardRunState?: QuoteCardRunState;
 }
 
 export interface SharedHorseVideoSupplyCount {
@@ -422,12 +426,16 @@ async function sharedVideoSupplyPasses(
   fleet: readonly AuthorHorse[] = [],
 ): Promise<{status:'ok';passes:Array<{kind: HorseVideoTopic; supply: SharedHorseVideoSupply | undefined}>} | {status:'unknown';error:string}> {
   if (!supply) return {status:'ok',passes:kinds.map(kind => ({kind, supply}))};
+  if (!supply.quoteCardRunState) {
+    supply.quoteCardRunState = { posted: 0, reserved: 0 };
+  }
   const allowQuoteCard = canPublishQuoteCardVideo({
     profileId,
     fleet,
     recent: supply.recent,
     recentStatus: supply.recentStatus,
-    quoteCardPostedInRun: supply.quoteCardRunState?.posted ?? 0,
+    quoteCardPostedInRun: supply.quoteCardRunState.posted,
+    quoteCardReservedInRun: supply.quoteCardRunState.reserved ?? 0,
   });
   const short: SharedHorseVideoSupply = {
     poker: [],
@@ -570,7 +578,7 @@ export async function prepareSharedHorseVideoSupply(
   const recent = await readRecentVideoContext();
   supply.recent = recent.items;
   supply.recentStatus = recent.status;
-  supply.quoteCardRunState = { posted: 0 };
+  supply.quoteCardRunState = { posted: 0, reserved: 0 };
   bumpSupplyStat(`recent_video_context_${recent.status}`, 1);
   return {
     status: 'ok',
@@ -840,6 +848,7 @@ export async function publishVideoClip(
     recent: sharedSupply?.recent,
     recentStatus: sharedSupply ? sharedSupply.recentStatus : 'unknown',
     quoteCardPostedInRun: sharedSupply?.quoteCardRunState?.posted ?? 0,
+    quoteCardReservedInRun: sharedSupply?.quoteCardRunState?.reserved ?? 0,
   });
 
   if (sharedSupply) {
@@ -995,173 +1004,218 @@ export async function publishVideoClip(
   let verificationUnknown = 0;
   const modelAttempt = modelAttemptContext ?? {};
   for (const candidate of captionCandidates) {
-    if (captionAttemptBudget) {
-      if (captionAttemptBudget.remaining <= 0) break;
-      captionAttemptBudget.remaining -= 1;
+    const isQuoteCard = isQuoteCardVideoClip(candidate as SportsClipRow);
+    let quoteCardReserved = false;
+    let quoteCardCommitted = false;
+    let quoteCardKeepReserved = false;
+    if (isQuoteCard) {
+      if (
+        !canPublishQuoteCardVideo({
+          profileId: horse.profile_id,
+          fleet,
+          recent: sharedSupply?.recent,
+          recentStatus: sharedSupply ? sharedSupply.recentStatus : 'unknown',
+          quoteCardPostedInRun: sharedSupply?.quoteCardRunState?.posted ?? 0,
+          quoteCardReservedInRun: sharedSupply?.quoteCardRunState?.reserved ?? 0,
+        })
+      ) {
+        bumpSupplyStat('quote_card_filtered');
+        continue;
+      }
+      if (sharedSupply) {
+        if (!sharedSupply.quoteCardRunState) {
+          sharedSupply.quoteCardRunState = { posted: 0, reserved: 0 };
+        }
+        if (!tryReserveQuoteCardSlot(sharedSupply.quoteCardRunState)) {
+          bumpSupplyStat('quote_card_filtered');
+          continue;
+        }
+        quoteCardReserved = true;
+      }
     }
-    bumpSupplyStat(`${clipType}_caption_candidate_attempted`);
 
-    if (!sharedSupply) {
-      const verdict = await youtubeValidity(candidate.source_url);
-      if (verdict !== 'ok') {
-        if (verdict === 'bad') {
-          invalidVideo += 1;
-          bumpSupplyStat(`${clipType}_clip_invalid_on_use`);
-          if (clipType === 'poker') {
-            const candidateId = (candidate as LibraryClip).id;
-            if (candidateId) {
-              await recordValidity(candidateId, false);
-              bumpSupplyStat('poker_clip_retired_on_use');
+    try {
+      if (captionAttemptBudget) {
+        if (captionAttemptBudget.remaining <= 0) break;
+        captionAttemptBudget.remaining -= 1;
+      }
+      bumpSupplyStat(`${clipType}_caption_candidate_attempted`);
+
+      if (!sharedSupply) {
+        const verdict = await youtubeValidity(candidate.source_url);
+        if (verdict !== 'ok') {
+          if (verdict === 'bad') {
+            invalidVideo += 1;
+            bumpSupplyStat(`${clipType}_clip_invalid_on_use`);
+            if (clipType === 'poker') {
+              const candidateId = (candidate as LibraryClip).id;
+              if (candidateId) {
+                await recordValidity(candidateId, false);
+                bumpSupplyStat('poker_clip_retired_on_use');
+              }
             }
+          } else {
+            verificationUnknown += 1;
+            bumpSupplyStat(`${clipType}_clip_unknown_on_use`);
           }
+          continue;
+        }
+      }
+
+      // Phase 2: the caption is written from a brief of THIS clip - its title,
+      // channel and sport - not drawn from a pool keyed on a category. See
+      // PostBrief.ts for what the old path produced.
+      // Prefer the title YouTube just gave us over the one the scraper stored,
+      // and repair the row while we are here (self-healing, bounded, one write).
+      const storedTitle = (candidate as LibraryClip).title || '';
+      const realTitle = cachedOembedTitle(candidate.source_url);
+      let title = storedTitle;
+      if (realTitle && isUninformativeTitle(storedTitle, (candidate as SportsClipRow).source ?? undefined)
+          && !isUninformativeTitle(realTitle, (candidate as SportsClipRow).source ?? undefined)) {
+        title = realTitle;
+        if (clipType === 'sports' && (candidate as SportsClipRow).id) {
+          const { error: fixErr } = await getSupabase()
+            .from('sports_clips')
+            .update({ title: realTitle })
+            .eq('id', (candidate as SportsClipRow).id);
+          if (fixErr) console.warn('[horse-publisher] title repair failed:', fixErr.message);
+          else bumpSupplyStat('title_repaired');
+        }
+      }
+      const key = assetKeyFor(candidate.source_url);
+      if (!key?.startsWith('yt:')) {
+        return { ...base, success: false, error: 'Selected video has no canonical YouTube identity' };
+      }
+      const written = await writeCaption(
+        horse as AuthorHorse,
+        {
+          kind: 'video',
+          title,
+          source: (candidate as SportsClipRow).source ?? undefined,
+          domainHint: clipType,
+          sportHint: (candidate as SportsClipRow).sport_type ?? (candidate as LibraryClip).category ?? null,
+        },
+        fleet,
+        { modelIdempotencyKey: captionModelIdempotencyKey(publicationKey, key), modelAttempt },
+      );
+      if (!written.text) {
+        if (written.belowFloor) {
+          belowFloor += 1;
+          bumpSupplyStat(`${clipType}_caption_below_floor`);
         } else {
-          verificationUnknown += 1;
-          bumpSupplyStat(`${clipType}_clip_unknown_on_use`);
+          stale += 1;
+          bumpSupplyStat(`${clipType}_caption_stale`);
         }
         continue;
       }
-    }
-
-    // Phase 2: the caption is written from a brief of THIS clip - its title,
-    // channel and sport - not drawn from a pool keyed on a category. See
-    // PostBrief.ts for what the old path produced.
-    // Prefer the title YouTube just gave us over the one the scraper stored,
-    // and repair the row while we are here (self-healing, bounded, one write).
-    const storedTitle = (candidate as LibraryClip).title || '';
-    const realTitle = cachedOembedTitle(candidate.source_url);
-    let title = storedTitle;
-    if (realTitle && isUninformativeTitle(storedTitle, (candidate as SportsClipRow).source ?? undefined)
-        && !isUninformativeTitle(realTitle, (candidate as SportsClipRow).source ?? undefined)) {
-      title = realTitle;
-      if (clipType === 'sports' && (candidate as SportsClipRow).id) {
-        const { error: fixErr } = await getSupabase()
-          .from('sports_clips')
-          .update({ title: realTitle })
-          .eq('id', (candidate as SportsClipRow).id);
-        if (fixErr) console.warn('[horse-publisher] title repair failed:', fixErr.message);
-        else bumpSupplyStat('title_repaired');
+      if (!written.semanticKey) {
+        missingSemantic += 1;
+        bumpSupplyStat(`${clipType}_caption_missing_semantic`);
+        continue;
       }
-    }
-    const key = assetKeyFor(candidate.source_url);
-    if (!key?.startsWith('yt:')) {
-      return { ...base, success: false, error: 'Selected video has no canonical YouTube identity' };
-    }
-    const written = await writeCaption(
-      horse as AuthorHorse,
-      {
-        kind: 'video',
-        title,
-        source: (candidate as SportsClipRow).source ?? undefined,
-        domainHint: clipType,
-        sportHint: (candidate as SportsClipRow).sport_type ?? (candidate as LibraryClip).category ?? null,
-      },
-      fleet,
-      { modelIdempotencyKey: captionModelIdempotencyKey(publicationKey, key), modelAttempt },
-    );
-    if (!written.text) {
-      if (written.belowFloor) {
-        belowFloor += 1;
-        bumpSupplyStat(`${clipType}_caption_below_floor`);
-      } else {
-        stale += 1;
-        bumpSupplyStat(`${clipType}_caption_stale`);
-      }
-      continue;
-    }
-    if (!written.semanticKey) {
-      missingSemantic += 1;
-      bumpSupplyStat(`${clipType}_caption_missing_semantic`);
-      continue;
-    }
-    const picked = { text: written.text, norm: normalizePhrase(written.text), collided: written.stale };
+      const picked = { text: written.text, norm: normalizePhrase(written.text), collided: written.stale };
 
-    const published = await publishHorseVideoAtomically({
-      authorId: horse.profile_id,
-      videoUrl: candidate.source_url,
-      caption: picked.text,
-      topic: clipType,
-      assetKey: key,
-      phraseNorm: picked.norm,
-      semanticKey: written.semanticKey,
-      metadata: {
-        clip_type: clipType,
-        clip_id: (candidate as SportsClipRow).id ?? (candidate as LibraryClip).video_id,
-        clip_source: (candidate as SportsClipRow).source ?? null,
-        scheduler,
-        // Durable slot protection. publish_horse_video_reel merges p_metadata
-        // into the row, so the key lands where the unique index on
-        // metadata->>'publication_key' reads it; an overlapping run of either
-        // producer raises 23505 inside the RPC. The reserved column is never set.
-        publication_key: publicationKey,
-      },
-    });
-    // Another run already published this horse's slot: the slot index
-    // raised 23505 inside the RPC, whose transaction rolled back, so no
-    // ledger row exists for this attempt. A duplicate, not a failure.
-    if (!published.success && isDuplicateSlotPublication(published)) {
-      return { ...base, success: false, skipped: 'duplicate_slot', publicationKey };
-    }
-    // The RPC transaction rolled back on this definite semantic-ledger guard,
-    // so a different bounded candidate is safe. This is the only database
-    // rejection that may advance: a failed acknowledgement may hide a commit,
-    // and every unrelated rejection remains terminal.
-    if (!published.success && isSemanticReusePublication(published)) {
-      semanticReuse += 1;
-      bumpSupplyStat(`${clipType}_caption_semantic_reuse`);
-      continue;
-    }
-    if (!published.success || !published.postId || !published.reelId) {
+      const published = await publishHorseVideoAtomically({
+        authorId: horse.profile_id,
+        videoUrl: candidate.source_url,
+        caption: picked.text,
+        topic: clipType,
+        assetKey: key,
+        phraseNorm: picked.norm,
+        semanticKey: written.semanticKey,
+        metadata: {
+          clip_type: clipType,
+          clip_id: (candidate as SportsClipRow).id ?? (candidate as LibraryClip).video_id,
+          clip_source: (candidate as SportsClipRow).source ?? null,
+          scheduler,
+          // Durable slot protection. publish_horse_video_reel merges p_metadata
+          // into the row, so the key lands where the unique index on
+          // metadata->>'publication_key' reads it; an overlapping run of either
+          // producer raises 23505 inside the RPC. The reserved column is never set.
+          publication_key: publicationKey,
+        },
+      });
+      // Another run already published this horse's slot: the slot index
+      // raised 23505 inside the RPC, whose transaction rolled back, so no
+      // ledger row exists for this attempt. A duplicate, not a failure.
+      if (!published.success && isDuplicateSlotPublication(published)) {
+        return { ...base, success: false, skipped: 'duplicate_slot', publicationKey };
+      }
+      // The RPC transaction rolled back on this definite semantic-ledger guard,
+      // so a different bounded candidate is safe. This is the only database
+      // rejection that may advance: a failed acknowledgement may hide a commit,
+      // and every unrelated rejection remains terminal.
+      if (!published.success && isSemanticReusePublication(published)) {
+        semanticReuse += 1;
+        bumpSupplyStat(`${clipType}_caption_semantic_reuse`);
+        continue;
+      }
+      if (!published.success || !published.postId || !published.reelId) {
+        if (published.outcome === 'unknown') {
+          quoteCardKeepReserved = true;
+        }
+        return {
+          ...base,
+          success: false,
+          outcome: published.outcome,
+          code: published.code,
+          publicationKey,
+          publicationAttempt: {
+            authorId: horse.profile_id,
+            publicationKey,
+            videoUrl: candidate.source_url,
+            caption: picked.text,
+            topic: clipType,
+            assetKey: key,
+            phraseNorm: picked.norm,
+            semanticKey: written.semanticKey,
+          },
+          error: published.error ?? 'Atomic horse video publication failed',
+        };
+      }
+      await recordBrief(published.postId, written.brief);
+      const publicationEvidence = await readHorseVideoPublicationEvidence({postId:published.postId,
+        reelId:published.reelId,authorId:horse.profile_id,caption:picked.text,assetKey:key});
+      bumpSupplyStat(`publication_${publicationEvidence.status}`);
+      if (published.created !== false && sharedSupply) {
+        if (isQuoteCard) {
+          if (quoteCardReserved && sharedSupply.quoteCardRunState) {
+            commitQuoteCardSlot(sharedSupply.quoteCardRunState);
+            quoteCardCommitted = true;
+          } else if (sharedSupply.quoteCardRunState) {
+            sharedSupply.quoteCardRunState.posted += 1;
+          } else {
+            sharedSupply.quoteCardRunState = { posted: 1, reserved: 0 };
+          }
+        }
+        if (sharedSupply.recent) {
+          sharedSupply.recent.unshift({title:storedTitle,caption:picked.text,
+            source:(candidate as SportsClipRow).source ?? '',topic:clipType});
+          sharedSupply.recent.splice(12);
+        }
+      }
       return {
         ...base,
-        success: false,
-        outcome: published.outcome,
-        code: published.code,
-        publicationKey,
-        publicationAttempt: {
-          authorId: horse.profile_id,
-          publicationKey,
-          videoUrl: candidate.source_url,
-          caption: picked.text,
-          topic: clipType,
-          assetKey: key,
-          phraseNorm: picked.norm,
-          semanticKey: written.semanticKey,
-        },
-        error: published.error ?? 'Atomic horse video publication failed',
+        success: true,
+        postId: published.postId,
+        reelId: published.reelId,
+        created: published.created,
+        publicationEvidence,
+        type: `${clipType}_video`,
+        caption: picked.text.slice(0, 60),
+        collided: picked.collided,
+        relevance: written.relevance,
+        grounding: written.grounding,
+        drafts: written.attempts,
+        belowFloor: written.belowFloor,
+        tagged: written.tagged?.alias,
+        briefSummary: summarise(written.brief),
       };
-    }
-    await recordBrief(published.postId, written.brief);
-    const publicationEvidence = await readHorseVideoPublicationEvidence({postId:published.postId,
-      reelId:published.reelId,authorId:horse.profile_id,caption:picked.text,assetKey:key});
-    bumpSupplyStat(`publication_${publicationEvidence.status}`);
-    if (published.created !== false && sharedSupply) {
-      if (isQuoteCardVideoClip(candidate as SportsClipRow)) {
-        if (sharedSupply.quoteCardRunState) sharedSupply.quoteCardRunState.posted += 1;
-        else sharedSupply.quoteCardRunState = { posted: 1 };
-      }
-      if (sharedSupply.recent) {
-        sharedSupply.recent.unshift({title:storedTitle,caption:picked.text,
-          source:(candidate as SportsClipRow).source ?? '',topic:clipType});
-        sharedSupply.recent.splice(12);
+    } finally {
+      if (quoteCardReserved && !quoteCardCommitted && !quoteCardKeepReserved) {
+        releaseQuoteCardSlot(sharedSupply?.quoteCardRunState);
       }
     }
-    return {
-      ...base,
-      success: true,
-      postId: published.postId,
-      reelId: published.reelId,
-      created: published.created,
-      publicationEvidence,
-      type: `${clipType}_video`,
-      caption: picked.text.slice(0, 60),
-      collided: picked.collided,
-      relevance: written.relevance,
-      grounding: written.grounding,
-      drafts: written.attempts,
-      belowFloor: written.belowFloor,
-      tagged: written.tagged?.alias,
-      briefSummary: summarise(written.brief),
-    };
   }
 
   if (verificationUnknown > 0) {

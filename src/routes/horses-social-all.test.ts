@@ -30,13 +30,14 @@ vi.mock('../lib/content-engine/HumanVoiceEngine.js', async (importOriginal) => (
 import { withDeadline, horsesSocialAll } from './horses-social-all.js';
 import {
   abortableSleep,
+  acceptFriendRequests,
   commentOnPosts,
   likePosts,
   reactToComments,
   replyToComments,
 } from '../lib/content-engine/HorseSocialEngine.js';
 import { processDirectMessages } from '../lib/content-engine/HorseMessengerEngine.js';
-import { THREAD_READ_LIMIT, writeComment } from '../lib/content-engine/VoiceWriter.js';
+import { THREAD_READ_LIMIT, writeComment, writeReply } from '../lib/content-engine/VoiceWriter.js';
 
 let db: FakeDb;
 
@@ -355,5 +356,101 @@ describe('VoiceWriter.sentencesSaidOn() bounded single-query scan', () => {
     expect(written.text).toBe('');
     expect(written.skipReason).toBe('deadline');
     expect(fromSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips DB reads immediately in writeReply when passed an aborted AbortSignal', async () => {
+    const fromSpy = vi.fn();
+    mockState.client = { from: fromSpy };
+    const ctrl = new AbortController();
+    ctrl.abort();
+
+    const written = await writeReply(
+      { profile_id: '11111111-1111-4111-8111-111111111111' },
+      { postId: 'p-abort', contentType: 'text', content: 'River bluff spot' },
+      'why fold there?',
+      'question',
+      ctrl.signal,
+    );
+
+    expect(written.text).toBe('');
+    expect(written.skipReason).toBe('deadline');
+    expect(fromSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed in sentencesSaidOn when social_comments returns null data without an explicit error', async () => {
+    mockState.client = {
+      from(table: string) {
+        const q: Record<string, unknown> = {};
+        const self = () => () => q;
+        q.select = self();
+        q.eq = self();
+        q.gte = self();
+        q.order = self();
+        q.limit = self();
+        q.maybeSingle = self();
+        q.abortSignal = self();
+        q.then = (resolve: (v: unknown) => void) => {
+          if (table === 'post_briefs') return resolve({ data: null, error: null });
+          if (table === 'social_comments') return resolve({ data: null, error: null });
+          return resolve({ data: [], error: null });
+        };
+        return q;
+      },
+    };
+
+    const written = await writeComment(
+      { profile_id: '11111111-1111-4111-8111-111111111111' },
+      {
+        postId: 'p-null-thread',
+        contentType: 'text',
+        content: 'Tournament poker rewards surviving more than winning pots.',
+      },
+    );
+
+    expect(written.text).toBe('');
+    expect(written.skipReason).toBe('post_thread_unreadable');
+  });
+
+  it('passes an AbortSignal timeout to sendSocialPush fetch and stops acceptFriendRequests between chunks on abort', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.1);
+    seedHorses(1);
+    db.seed('social_posts', [
+      { id: 'p-push', author_id: 'u-real-person', content: 'Nice hand', created_at: new Date().toISOString() },
+    ]);
+
+    const pushSignals: Array<AbortSignal | undefined> = [];
+    const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      pushSignals.push(init?.signal ?? undefined);
+      return new Response('{}');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const likeCtrl = new AbortController();
+    const likeRes = await likePosts(1, true, undefined, likeCtrl.signal);
+    expect(likeRes.liked).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(pushSignals[0]).toBeInstanceOf(AbortSignal);
+    expect(pushSignals[0]!.aborted).toBe(false);
+
+    // acceptFriendRequests with >100 horses stops cleanly between chunks when aborted
+    db = new FakeDb();
+    mockState.client = db.client;
+    seedHorses(250);
+    const friendCtrl = new AbortController();
+    let friendshipChunkReads = 0;
+    const origFrom = db.client.from;
+    mockState.client = {
+      ...db.client,
+      from: (table: string) => {
+        if (table === 'friendships') {
+          friendshipChunkReads += 1;
+          if (friendshipChunkReads === 1) friendCtrl.abort(new Error('deadline'));
+        }
+        return origFrom(table);
+      },
+    };
+    const acceptRes = await acceptFriendRequests(15, friendCtrl.signal);
+    expect(friendshipChunkReads).toBe(1);
+    expect(acceptRes).toMatchObject({ accepted: 0, skip_reasons: { deadline: 1 } });
   });
 });

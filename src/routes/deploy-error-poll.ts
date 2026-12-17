@@ -191,6 +191,198 @@ export const VERCEL_READ_ATTEMPTS = 3;
 const VERCEL_READ_TIMEOUT_MS = 15000;
 const VERCEL_READ_BACKOFF_MS = [1000, 3000];
 
+export const DEFAULT_PRODUCTION_HEALTH_BASE_URL = 'https://smarter.poker';
+export const HEALTH_PROBE_TIMEOUT_MS = 9_000;
+export const HEALTH_PROBE_RETRY_DELAY_MS = 1_500;
+export const HEALTH_PROBE_MAX_ATTEMPTS = 2;
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+export interface VerifiedRecoveryEvidence {
+  health_verified: boolean;
+  commit_sha: string | null;
+  deployment_id: string | null;
+  health_status: string | null;
+  health_commit_match: boolean;
+  verified_at: string;
+  health_url: string;
+  health_http_status: number | null;
+  health_commit_sha: string | null;
+  probe_error?: string;
+}
+
+export interface HealthProbeOptions {
+  baseUrl?: string;
+  healthUrl?: string;
+  timeoutMs?: number;
+  retryDelayMs?: number;
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
+}
+
+function normalizeHexSha(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return HEX_SHA_RE.test(trimmed) ? trimmed : null;
+}
+
+export function resolveProductionHealthUrl(
+  opts: Pick<HealthProbeOptions, 'baseUrl' | 'healthUrl'> = {},
+): string {
+  if (typeof opts.healthUrl === 'string' && opts.healthUrl.trim()) {
+    return opts.healthUrl.trim();
+  }
+  const base =
+    typeof opts.baseUrl === 'string' && opts.baseUrl.trim()
+      ? opts.baseUrl.trim()
+      : (process.env.DEPLOY_POLL_HEALTH_BASE_URL?.trim() || '');
+  if (base) {
+    const trimmed = base.replace(/\/+$/, '');
+    return trimmed.endsWith('/api/health') ? trimmed : `${trimmed}/api/health`;
+  }
+  const envUrl = process.env.DEPLOY_MONITOR_HEALTH_URL?.trim();
+  if (envUrl) return envUrl;
+  return `${DEFAULT_PRODUCTION_HEALTH_BASE_URL}/api/health`;
+}
+
+/**
+ * Strictly read-only GET probe of production `/api/health` used when resolving
+ * open `VercelDeploymentFailed` alerts on a newer READY production build.
+ *
+ * Produces the structured `payload.verified_recovery` object consumed by World
+ * Hub's `extractVerifiedRecovery` (`src/lib/dailyDigest/assemble.mjs`). Fails
+ * closed (`health_verified: false`) on any non-200 response, non-`ok` status,
+ * timeout/network failure, or commit SHA mismatch. Retries once after a short
+ * delay on transient failures or CDN commit-SHA propagation lag.
+ */
+export async function probeProductionHealth(
+  expected: { commitSha?: string | null; deploymentId?: string | null },
+  opts: HealthProbeOptions = {},
+): Promise<VerifiedRecoveryEvidence> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? (() => new Date());
+  const timeoutMs =
+    typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+      ? opts.timeoutMs
+      : HEALTH_PROBE_TIMEOUT_MS;
+  const retryDelayMs =
+    typeof opts.retryDelayMs === 'number' && Number.isFinite(opts.retryDelayMs) && opts.retryDelayMs >= 0
+      ? opts.retryDelayMs
+      : HEALTH_PROBE_RETRY_DELAY_MS;
+  const healthUrl = resolveProductionHealthUrl(opts);
+
+  const expectedRaw =
+    typeof expected.commitSha === 'string' && expected.commitSha.trim()
+      ? expected.commitSha.trim()
+      : null;
+  const expectedNorm = normalizeHexSha(expectedRaw);
+  const deploymentId =
+    typeof expected.deploymentId === 'string' && expected.deploymentId.trim()
+      ? expected.deploymentId.trim()
+      : null;
+
+  let lastResult: VerifiedRecoveryEvidence = {
+    health_verified: false,
+    commit_sha: expectedNorm ?? expectedRaw,
+    deployment_id: deploymentId,
+    health_status: null,
+    health_commit_match: false,
+    verified_at: now().toISOString(),
+    health_url: healthUrl,
+    health_http_status: null,
+    health_commit_sha: null,
+  };
+
+  for (let attempt = 1; attempt <= HEALTH_PROBE_MAX_ATTEMPTS; attempt++) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timeoutMs);
+    timer.unref?.();
+    let shouldRetry = false;
+
+    try {
+      const res = await fetchImpl(healthUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
+        signal: abort.signal,
+      });
+      const httpStatus = typeof res.status === 'number' ? res.status : (res.ok ? 200 : 0);
+      let body: Record<string, unknown> | null = null;
+      try {
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          body = parsed as Record<string, unknown>;
+        }
+      } catch {
+        body = null;
+      }
+
+      const observedStatus =
+        typeof body?.status === 'string' && body.status.trim()
+          ? body.status.trim()
+          : null;
+      const observedRaw =
+        typeof body?.commitSha === 'string' && body.commitSha.trim()
+          ? body.commitSha.trim()
+          : (typeof body?.version === 'string' && body.version.trim() ? body.version.trim() : null);
+      const observedNorm = normalizeHexSha(observedRaw);
+
+      const commitMatch = expectedRaw
+        ? Boolean(expectedNorm && observedNorm && expectedNorm === observedNorm)
+        : Boolean(observedNorm);
+      const healthVerified =
+        httpStatus === 200
+        && observedStatus === 'ok'
+        && (!expectedRaw || commitMatch);
+
+      lastResult = {
+        health_verified: healthVerified,
+        commit_sha: expectedNorm ?? observedNorm ?? expectedRaw ?? null,
+        deployment_id: deploymentId,
+        health_status: observedStatus,
+        health_commit_match: commitMatch,
+        verified_at: now().toISOString(),
+        health_url: healthUrl,
+        health_http_status: httpStatus || null,
+        health_commit_sha: observedRaw,
+      };
+
+      if (healthVerified) {
+        return lastResult;
+      }
+
+      shouldRetry =
+        httpStatus !== 200
+        || observedStatus !== 'ok'
+        || (Boolean(expectedRaw) && !commitMatch);
+    } catch (err) {
+      lastResult = {
+        health_verified: false,
+        commit_sha: expectedNorm ?? expectedRaw,
+        deployment_id: deploymentId,
+        health_status: null,
+        health_commit_match: false,
+        verified_at: now().toISOString(),
+        health_url: healthUrl,
+        health_http_status: null,
+        health_commit_sha: null,
+        probe_error: (err instanceof Error ? err.message : String(err)).slice(0, 240),
+      };
+      shouldRetry = true;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (attempt < HEALTH_PROBE_MAX_ATTEMPTS && shouldRetry) {
+      await sleep(retryDelayMs);
+    } else {
+      break;
+    }
+  }
+
+  return lastResult;
+}
+
 const retryableStatus = (status: number) => status === 429 || status >= 500;
 
 /**
@@ -323,6 +515,20 @@ export async function deployErrorPoll(c: Context) {
         ? ready.ready
         : Date.now();
       const readyAtIso = new Date(readyAtMs).toISOString();
+      let verifiedRecoveryPromise: Promise<VerifiedRecoveryEvidence> | null = null;
+      let verifiedRecovery: VerifiedRecoveryEvidence | null = null;
+      const getVerifiedRecovery = (): Promise<VerifiedRecoveryEvidence> => {
+        if (!verifiedRecoveryPromise) {
+          verifiedRecoveryPromise = probeProductionHealth({
+            commitSha: readySha || null,
+            deploymentId: ready.uid,
+          }).then((evidence) => {
+            verifiedRecovery = evidence;
+            return evidence;
+          });
+        }
+        return verifiedRecoveryPromise;
+      };
       const { resolvedKeys } = await resolveOpenOperationalAlerts({
         source: 'workers.deploy-error-poll',
         alertnames: ['VercelDeploymentFailed', 'AutofixRebuildFailed'],
@@ -335,21 +541,26 @@ export async function deployErrorPoll(c: Context) {
           }
           return true;
         },
-        buildPayload: (row) => ({
-          resolved_at: readyAtIso,
-          deploymentId: typeof row.payload.deploymentId === 'string' ? row.payload.deploymentId : null,
-          successorDeploymentId: ready.uid,
-          successorCommitSha: readySha,
-          summary: `${row.alertname} cleared: newer main deployment ${ready.uid}${readySha ? ` (${readySha.substring(0, 9)})` : ''} is READY`,
-          note: 'Source observation only: main is READY again. Historical failure investigation state is preserved.',
-          repository: `${GITHUB_OWNER}/${GITHUB_REPO}`,
-        }),
+        buildPayload: async (row) => {
+          const recovery = await getVerifiedRecovery();
+          return {
+            resolved_at: readyAtIso,
+            deploymentId: typeof row.payload.deploymentId === 'string' ? row.payload.deploymentId : null,
+            successorDeploymentId: ready.uid,
+            successorCommitSha: readySha,
+            summary: `${row.alertname} cleared: newer main deployment ${ready.uid}${readySha ? ` (${readySha.substring(0, 9)})` : ''} is READY`,
+            note: 'Source observation only: main is READY again. Historical failure investigation state is preserved.',
+            repository: `${GITHUB_OWNER}/${GITHUB_REPO}`,
+            verified_recovery: recovery,
+          };
+        },
       });
       return c.json({
         action: 'ok',
         message: 'Latest settled main deployment is READY',
         latestSha: readySha ? readySha.substring(0, 9) : undefined,
         resolvedAlerts: resolvedKeys.length,
+        ...(verifiedRecovery ? { verified_recovery: verifiedRecovery } : {}),
       });
     }
     if (verdict.kind === 'unsettled') {

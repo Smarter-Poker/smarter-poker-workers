@@ -40,11 +40,13 @@ export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
 interface BotTimingRpcRow {
-  user_id: string;
-  sample_count: number | string;
-  mean_ms: number | string;
-  std_ms: number | string;
-  hands_scanned: number | string;
+  user_id?: string | null;
+  sample_count?: number | string | null;
+  mean_ms?: number | string | null;
+  std_ms?: number | string | null;
+  hands_scanned?: number | string | null;
+  hands_truncated?: boolean | null;
+  users_scanned?: number | string | null;
 }
 
 interface ScanResult {
@@ -113,12 +115,20 @@ export async function antiCheatBotTiming(c: Context) {
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
-  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
+  const firstRow = rpcRows[0];
+  const handsScanned = Number(firstRow?.hands_scanned ?? 0);
+  const handsTruncated =
+    typeof firstRow?.hands_truncated === 'boolean'
+      ? firstRow.hands_truncated
+      : handsScanned >= MAX_SCAN_HANDS;
+  const reportedUsersScanned =
+    firstRow?.users_scanned != null && Number.isFinite(Number(firstRow.users_scanned))
+      ? Number(firstRow.users_scanned)
+      : null;
 
   const candidates: BotTimingFlagRow[] = [];
   for (const row of rpcRows) {
-    const userId = String(row.user_id ?? '');
+    const userId = typeof row.user_id === 'string' ? row.user_id.trim() : '';
     if (!userId) continue;
     const sampleCount = Number(row.sample_count ?? 0);
     const mean = Number(row.mean_ms ?? 0);
@@ -146,9 +156,15 @@ export async function antiCheatBotTiming(c: Context) {
       status: 'open',
     });
   }
+  if (reportedUsersScanned !== null) {
+    result.users_scanned = reportedUsersScanned;
+  }
 
   // Batched dedupe SELECT + bulk INSERT (replaces N+1 per-user serial queries).
-  if (candidates.length > 0 && !deadlineHit) {
+  let incompleteWrites = false;
+  if (candidates.length > 0 && deadlineHit) {
+    incompleteWrites = true;
+  } else if (candidates.length > 0) {
     const uniquePlayerIds = [...new Set(candidates.map((cand) => cand.player_id))];
     const existingPlayers = new Set<string>();
     const dedupedPlayers = new Set<string>();
@@ -157,6 +173,7 @@ export async function antiCheatBotTiming(c: Context) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
         deadlineHit = true;
+        incompleteWrites = true;
         break;
       }
       const chunk = uniquePlayerIds.slice(i, i + FLAG_BATCH_SIZE);
@@ -183,6 +200,7 @@ export async function antiCheatBotTiming(c: Context) {
       } catch (err) {
         if (err instanceof DeadlineExceededError) {
           deadlineHit = true;
+          incompleteWrites = true;
           break;
         }
         result.errors.push(`dedupe batch: ${(err as Error).message}`);
@@ -202,11 +220,14 @@ export async function antiCheatBotTiming(c: Context) {
 
     if (scanWindow.dryRun) {
       result.flags_written += toInsert.length;
-    } else if (toInsert.length > 0 && !deadlineHit) {
+    } else if (toInsert.length > 0 && deadlineHit) {
+      incompleteWrites = true;
+    } else if (toInsert.length > 0) {
       for (let i = 0; i < toInsert.length; i += FLAG_BATCH_SIZE) {
         const remainingMs = deadlineAt - Date.now();
         if (remainingMs <= 0) {
           deadlineHit = true;
+          incompleteWrites = true;
           break;
         }
         const batch = toInsert.slice(i, i + FLAG_BATCH_SIZE);
@@ -224,6 +245,7 @@ export async function antiCheatBotTiming(c: Context) {
         } catch (err) {
           if (err instanceof DeadlineExceededError) {
             deadlineHit = true;
+            incompleteWrites = true;
             break;
           }
           result.errors.push(`bulk insert (${batch.length} rows): ${(err as Error).message}`);
@@ -232,8 +254,9 @@ export async function antiCheatBotTiming(c: Context) {
     }
   }
 
-  return c.json({
-    ok: result.errors.length === 0,
+  const ok = result.errors.length === 0 && !incompleteWrites;
+  const payload = {
+    ok,
     detector_rpc: 'detect_bot_timing_v1',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
@@ -246,5 +269,6 @@ export async function antiCheatBotTiming(c: Context) {
     duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,
     ...result,
-  });
+  };
+  return ok ? c.json(payload) : c.json(payload, 503);
 }

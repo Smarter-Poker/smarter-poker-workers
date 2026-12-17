@@ -14,9 +14,11 @@
  * Auth: /cron/* middleware chain.
  */
 import type { Context } from 'hono';
-import { getSupabase } from '../lib/supabase.js';
+import { getSupabaseWithTimeout } from '../lib/supabase.js';
 
 export const TRAINING_CACHE_AUDIT_RPC = 'fn_training_cache_run_drift_audit';
+/** Safely above Wave 1 Postgres statement_timeout='25s' on fn_training_cache_run_drift_audit. */
+export const TRAINING_CACHE_AUDIT_TIMEOUT_MS = 30_000;
 
 export interface TrainingCacheAuditResult {
   runDate: string;
@@ -49,7 +51,7 @@ export async function trainingCacheDriftAudit(c: Context) {
   const started = Date.now();
 
   try {
-    const supabase = getSupabase();
+    const supabase = getSupabaseWithTimeout(TRAINING_CACHE_AUDIT_TIMEOUT_MS);
     const { data, error } = await supabase.rpc(TRAINING_CACHE_AUDIT_RPC, {});
 
     if (error) {

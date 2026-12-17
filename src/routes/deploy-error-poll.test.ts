@@ -124,3 +124,157 @@ describe('extractDeploymentDiagnostics and formatDeployFailureMessage', () => {
     expect(msgOnly).toBe('Deployment dpl_2 settled as ERROR for commit abc1234. Error: Module not found.');
   });
 });
+
+describe('probeProductionHealth closed-loop verified_recovery contract', () => {
+  const noSleep = async () => {};
+  const fixedNow = () => new Date('2026-12-17T02:30:00.000Z');
+  const fullSha = 'aca9e1063f944cdc484f112233445566778899aa';
+
+  it('returns health_verified: true with exact World Hub extractVerifiedRecovery fields on HTTP 200 ok + commitSha match', async () => {
+    const {
+      HEALTH_PROBE_TIMEOUT_MS,
+      probeProductionHealth,
+      resolveProductionHealthUrl,
+    } = await import('./deploy-error-poll.js');
+    expect(HEALTH_PROBE_TIMEOUT_MS).toBe(9_000);
+    expect(resolveProductionHealthUrl()).toBe('https://smarter.poker/api/health');
+    expect(resolveProductionHealthUrl({ baseUrl: 'https://staging.smarter.poker/' })).toBe(
+      'https://staging.smarter.poker/api/health',
+    );
+
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      expect(String(input)).toBe('https://smarter.poker/api/health');
+      expect(init?.method).toBe('GET');
+      expect(init?.signal).toBeInstanceOf(AbortSignal);
+      return new Response(
+        JSON.stringify({ status: 'ok', commitSha: fullSha, version: fullSha }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const evidence = await probeProductionHealth(
+      { commitSha: fullSha.toUpperCase(), deploymentId: 'dpl_ready_001' },
+      { fetchImpl, sleep: noSleep, now: fixedNow },
+    );
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(evidence).toMatchObject({
+      health_verified: true,
+      commit_sha: fullSha,
+      deployment_id: 'dpl_ready_001',
+      health_status: 'ok',
+      health_commit_match: true,
+      verified_at: '2026-12-17T02:30:00.000Z',
+      health_http_status: 200,
+      health_commit_sha: fullSha,
+    });
+  });
+
+  it('retries once on commitSha propagation lag or non-200 and verifies on the second attempt', async () => {
+    const { probeProductionHealth } = await import('./deploy-error-poll.js');
+    const sleep = vi.fn(async () => {});
+    let calls = 0;
+    const fetchImpl = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ status: 'ok', commitSha: '0000000000000000000000000000000000000000' }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ status: 'ok', commitSha: fullSha }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+
+    const evidence = await probeProductionHealth(
+      { commitSha: fullSha, deploymentId: 'dpl_ready_002' },
+      { fetchImpl, sleep, now: fixedNow, retryDelayMs: 25 },
+    );
+
+    expect(calls).toBe(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(25);
+    expect(evidence.health_verified).toBe(true);
+    expect(evidence.health_commit_match).toBe(true);
+    expect(evidence.commit_sha).toBe(fullSha);
+  });
+
+  it('fails closed (health_verified: false) when /api/health stays degraded, mismatches commitSha, or times out', async () => {
+    const { probeProductionHealth } = await import('./deploy-error-poll.js');
+
+    // Case 1: degraded 503
+    const degradedFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ status: 'degraded', commitSha: fullSha }), { status: 503 }),
+    ) as unknown as typeof fetch;
+    const degraded = await probeProductionHealth(
+      { commitSha: fullSha, deploymentId: 'dpl_ready_003' },
+      { fetchImpl: degradedFetch, sleep: noSleep, now: fixedNow },
+    );
+    expect(degradedFetch).toHaveBeenCalledTimes(2);
+    expect(degraded).toMatchObject({
+      health_verified: false,
+      commit_sha: fullSha,
+      deployment_id: 'dpl_ready_003',
+      health_status: 'degraded',
+      health_commit_match: true,
+      health_http_status: 503,
+    });
+
+    // Case 2: HTTP 200 ok but wrong commitSha persists across retry
+    const mismatchFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ status: 'ok', commitSha: 'deadbeef1234567' }), { status: 200 }),
+    ) as unknown as typeof fetch;
+    const mismatch = await probeProductionHealth(
+      { commitSha: fullSha, deploymentId: 'dpl_ready_004' },
+      { fetchImpl: mismatchFetch, sleep: noSleep, now: fixedNow },
+    );
+    expect(mismatchFetch).toHaveBeenCalledTimes(2);
+    expect(mismatch).toMatchObject({
+      health_verified: false,
+      commit_sha: fullSha,
+      deployment_id: 'dpl_ready_004',
+      health_status: 'ok',
+      health_commit_match: false,
+    });
+
+    // Case 3: network/abort error
+    const downFetch = vi.fn(async () => {
+      throw new Error('connect ETIMEDOUT');
+    }) as unknown as typeof fetch;
+    const down = await probeProductionHealth(
+      { commitSha: fullSha, deploymentId: 'dpl_ready_005' },
+      { fetchImpl: downFetch, sleep: noSleep, now: fixedNow },
+    );
+    expect(downFetch).toHaveBeenCalledTimes(2);
+    expect(down).toMatchObject({
+      health_verified: false,
+      commit_sha: fullSha,
+      deployment_id: 'dpl_ready_005',
+      health_status: null,
+      health_commit_match: false,
+      probe_error: 'connect ETIMEDOUT',
+    });
+  });
+
+  it('verifies when expected commitSha is absent and /api/health returns HTTP 200 ok with live commitSha', async () => {
+    const { probeProductionHealth } = await import('./deploy-error-poll.js');
+    const fetchImpl = vi.fn(async () =>
+      new Response(JSON.stringify({ status: 'ok', commitSha: fullSha }), { status: 200 }),
+    ) as unknown as typeof fetch;
+
+    const evidence = await probeProductionHealth(
+      { commitSha: null, deploymentId: 'dpl_ready_006' },
+      { fetchImpl, sleep: noSleep, now: fixedNow },
+    );
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(evidence).toMatchObject({
+      health_verified: true,
+      commit_sha: fullSha,
+      deployment_id: 'dpl_ready_006',
+      health_status: 'ok',
+      health_commit_match: true,
+    });
+  });
+});

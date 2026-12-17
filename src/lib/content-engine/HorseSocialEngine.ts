@@ -56,14 +56,19 @@ function shuffleHorses<T>(arr: T[]): T[] {
     return arr;
 }
 
+export const SOCIAL_PUSH_TIMEOUT_MS = 8_000;
+
 // Lazy-init Supabase client (RAT-AUTH-NUCLEAR compliant)
 // Prevents "supabaseKey is required" crash when env vars aren't yet available at module load
 // Helper function to send PWA push notifications to real users for social interactions
-async function sendSocialPush(targetId, horseIds, title, message, urlString) {
+async function sendSocialPush(targetId, horseIds, title, message, urlString, signal?: AbortSignal) {
     if (!targetId || horseIds.includes(targetId)) return; // Do not push to other horses
+    if (signal?.aborted) return;
 
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://smarter.poker';
     const finalUrl = urlString.startsWith('http') ? urlString : `${baseUrl}${urlString}`;
+    const timeoutSignal = AbortSignal.timeout(SOCIAL_PUSH_TIMEOUT_MS);
+    const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 
     try {
         await fetch(`${baseUrl}/api/notifications/send`, {
@@ -72,6 +77,7 @@ async function sendSocialPush(targetId, horseIds, title, message, urlString) {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`
             },
+            signal: fetchSignal,
             body: JSON.stringify({
                 title,
                 message,
@@ -81,7 +87,7 @@ async function sendSocialPush(targetId, horseIds, title, message, urlString) {
             })
         });
     } catch (e) {
-        console.warn('Failed to send social interaction push:', e.message);
+        console.warn('Failed to send social interaction push:', e?.message ?? String(e));
     }
 }
 
@@ -487,6 +493,10 @@ export async function acceptFriendRequests(maxAccepts = 15, signal?: AbortSignal
     // the fleet, so every request eventually becomes the oldest.
     const pendingAll = [];
     for (let i = 0; i < horseIds.length; i += PENDING_RECIPIENT_CHUNK) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { accepted: 0, skip_reasons: skips };
+        }
         const chunk = horseIds.slice(i, i + PENDING_RECIPIENT_CHUNK);
         try {
             const { rows, truncated } = await pagedSelect(
@@ -498,10 +508,16 @@ export async function acceptFriendRequests(maxAccepts = 15, signal?: AbortSignal
                     .order('created_at', { ascending: true })
                     .order('id', { ascending: true }),
                 PENDING_READ_MAX,
+                undefined,
+                signal,
             );
             if (truncated) bump(skips, 'pending_truncated');
             pendingAll.push(...rows);
         } catch (e) {
+            if (signal?.aborted) {
+                bump(skips, 'deadline');
+                return { accepted: 0, skip_reasons: skips };
+            }
             console.warn('[acceptFriendRequests] pending read failed for a chunk of horses:', describeError(e));
             bump(skips, 'pending_unreadable');
         }
@@ -816,6 +832,11 @@ export async function commentOnPosts(
             }
         }
 
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            break;
+        }
+
         // Insert comment in one write
         const { error } = await getSupabase()
             .from('social_comments')
@@ -836,12 +857,12 @@ export async function commentOnPosts(
                 reference_id: post.id,
                 message: `mentioned you in a comment`
             });
-            await sendSocialPush(taggedFriend.profile_id, horseIds, 'New Mention', `${horse.name} mentioned you in a comment.`, `/hub/social-media?post_id=${post.id}`);
+            await sendSocialPush(taggedFriend.profile_id, horseIds, 'New Mention', `${horse.name} mentioned you in a comment.`, `/hub/social-media?post_id=${post.id}`, signal);
         }
 
         if (!error) {
             // Trigger push notification to the post author
-            await sendSocialPush(post.author_id, horseIds, 'New Comment', `${horse.name} commented on your post: "${comment}"`, `/hub/social-media?post_id=${post.id}`);
+            await sendSocialPush(post.author_id, horseIds, 'New Comment', `${horse.name} commented on your post: "${comment}"`, `/hub/social-media?post_id=${post.id}`, signal);
 
             const author = allHorses.find(h => h.profile_id === post.author_id);
             console.debug(`   ${horse.name} → ${author?.name || 'User'}'s post: "${comment}"`);
@@ -1031,7 +1052,7 @@ export async function likePosts(
             if (!error) {
                 // Trigger push notification to post author
                 const reactionEmoji = reaction === 'love' ? '❤️' : reaction === 'fire' ? '🔥' : reaction === 'wow' ? '😲' : reaction === 'haha' ? '😂' : '👍';
-                await sendSocialPush(post.author_id, horseIds, `New Reaction`, `${horse.name} reacted ${reactionEmoji} to your post.`, `/hub/social-media?post_id=${post.id}`);
+                await sendSocialPush(post.author_id, horseIds, `New Reaction`, `${horse.name} reacted ${reactionEmoji} to your post.`, `/hub/social-media?post_id=${post.id}`, signal);
 
                 console.debug(`   ${horse.name} liked a post ❤️`);
                 liked++;
@@ -1165,10 +1186,16 @@ export async function replyToComments(
                 .order('created_at', { ascending: false })
                 .order('id', { ascending: false }),
             THREAD_DISCOVERY_MAX,
+            undefined,
+            signal,
         );
         recentRows = recent.rows;
         if (recent.truncated) bump(skips, 'discovery_truncated');
     } catch (e) {
+        if (signal?.aborted) {
+            bump(skips, 'deadline');
+            return { replied: 0, activeHorses: activeHorses.length, reply_reasons: {}, skip_reasons: skips };
+        }
         console.warn('[replyToComments] thread read failed:', describeError(e));
         return { replied: 0, activeHorses: activeHorses.length, reply_reasons: {}, skip_reasons: { threads_unreadable: 1 } };
     }
@@ -1226,6 +1253,8 @@ export async function replyToComments(
                     .order('created_at', { ascending: true })
                     .order('id', { ascending: true }),
                 THREAD_READ_MAX,
+                undefined,
+                signal,
             );
             if (truncated) {
                 bump(skips, 'thread_truncated', chunk.length);
@@ -1246,6 +1275,10 @@ export async function replyToComments(
                 threads.set(r.post_id, list);
             }
         } catch (e) {
+            if (signal?.aborted) {
+                bump(skips, 'deadline');
+                return { replied: 0, activeHorses: activeHorses.length, reply_reasons: {}, skip_reasons: skips, threads_read: threads.size };
+            }
             console.warn('[replyToComments] whole-thread read failed:', describeError(e));
             bump(skips, 'thread_unreadable', chunk.length);
         }
@@ -1315,7 +1348,12 @@ export async function replyToComments(
             },
             target.content,
             composerReason(reason),
+            signal,
         );
+        if (signal?.aborted || written.skipReason === 'deadline') {
+            bump(skips, 'deadline');
+            break;
+        }
         const replyText = written.text;
         if (!replyText || replyText.trim().length < 2) {
             bump(skips, written.skipReason ?? (written.stale ? 'stale' : written.belowFloor ? 'below_floor' : 'no_text'));
@@ -1364,7 +1402,7 @@ export async function replyToComments(
             reasons[reason] = (reasons[reason] ?? 0) + 1;
 
             // Trigger push notification to the original comment author
-            await sendSocialPush(comment.author_id, horseIds, 'New Reply', `${horse.name} replied to your comment: "${replyText}"`, `/hub/social-media?post_id=${comment.post_id}`);
+            await sendSocialPush(comment.author_id, horseIds, 'New Reply', `${horse.name} replied to your comment: "${replyText}"`, `/hub/social-media?post_id=${comment.post_id}`, signal);
 
             console.debug(`   ${horse.name} replied: "${replyText}"`);
             // horse_thread_state carries the id of the reply just written. The

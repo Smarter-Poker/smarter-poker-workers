@@ -44,6 +44,11 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
  * dispatcher ceiling.
  */
 export const MAX_RPC_REQUEST_TIMEOUT_MS = 45_000;
+/**
+ * FIFO cache ceiling for distinct explicit-timeout clients so varying or
+ * dynamic timeout arguments cannot grow `cachedByTimeout` unboundedly.
+ */
+export const MAX_CACHED_TIMEOUT_CLIENTS = 8;
 
 /**
  * Read at CALL time, not at import time. A constant evaluated when the module
@@ -158,6 +163,10 @@ export function getSupabaseWithTimeout(timeoutMs: number): SupabaseClient {
       fetch: (input, init) => fetchWithTimeout(input, init, fetch, clamped),
     },
   });
+  if (cachedByTimeout.size >= MAX_CACHED_TIMEOUT_CLIENTS) {
+    const oldestKey = cachedByTimeout.keys().next().value;
+    if (oldestKey !== undefined) cachedByTimeout.delete(oldestKey);
+  }
   cachedByTimeout.set(clamped, client);
   return client;
 }

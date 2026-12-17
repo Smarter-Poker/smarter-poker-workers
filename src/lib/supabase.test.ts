@@ -5,6 +5,7 @@ import {
   fetchWithTimeout,
   getSupabase,
   getSupabaseWithTimeout,
+  MAX_CACHED_TIMEOUT_CLIENTS,
   MAX_RPC_REQUEST_TIMEOUT_MS,
   resetSupabaseForTest,
 } from './supabase.js';
@@ -127,5 +128,32 @@ describe('getSupabase fail-closed env validation', () => {
     process.env.SUPABASE_SERVICE_ROLE_KEY = 'k'.repeat(24) + '\\n';
     expect(() => getSupabase()).toThrow(/malformed \(trailing_escaped_newline\)/);
     expect(() => getSupabaseWithTimeout(35_000)).toThrow(/malformed \(trailing_escaped_newline\)/);
+  });
+
+  it('caps cachedByTimeout at MAX_CACHED_TIMEOUT_CLIENTS (8) with FIFO eviction of the oldest key', () => {
+    expect(MAX_CACHED_TIMEOUT_CLIENTS).toBe(8);
+    delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    delete process.env.SUPABASE_SECRET_KEY;
+    process.env.SUPABASE_URL = 'https://example.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'k'.repeat(32);
+
+    const clients = Array.from({ length: MAX_CACHED_TIMEOUT_CLIENTS }, (_, i) =>
+      getSupabaseWithTimeout(10_000 + i * 1_000),
+    );
+    // All 8 stay cached on repeat lookup.
+    for (let i = 0; i < MAX_CACHED_TIMEOUT_CLIENTS; i++) {
+      expect(getSupabaseWithTimeout(10_000 + i * 1_000)).toBe(clients[i]);
+    }
+
+    // Adding a 9th distinct timeout evicts only the oldest (10_000) FIFO.
+    const ninth = getSupabaseWithTimeout(25_000);
+    expect(getSupabaseWithTimeout(25_000)).toBe(ninth);
+    for (let i = 1; i < MAX_CACHED_TIMEOUT_CLIENTS; i++) {
+      expect(getSupabaseWithTimeout(10_000 + i * 1_000)).toBe(clients[i]);
+    }
+    const recreatedFirst = getSupabaseWithTimeout(10_000);
+    expect(recreatedFirst).not.toBe(clients[0]);
+    // Re-adding 10_000 evicted the next-oldest key (11_000).
+    expect(getSupabaseWithTimeout(11_000)).not.toBe(clients[1]);
   });
 });

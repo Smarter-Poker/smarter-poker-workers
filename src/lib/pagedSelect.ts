@@ -35,6 +35,23 @@ export interface PagedResult<T> {
   pages: number;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'pagedSelect aborted');
+  err.name = 'AbortError';
+  throw err;
+}
+
+function attachAbortSignal<T>(query: T, signal?: AbortSignal): T {
+  if (!signal) return query;
+  const maybeAbortable = query as { abortSignal?: (s: AbortSignal) => T };
+  return typeof maybeAbortable.abortSignal === 'function'
+    ? maybeAbortable.abortSignal(signal)
+    : query;
+}
+
 /**
  * `build` must return a fresh query for each page — a PostgREST builder is a
  * one-shot thenable and cannot be re-executed.
@@ -43,14 +60,17 @@ export async function pagedSelect<T>(
   build: () => PostgrestFilterBuilder<any, any, any, any, any>,
   max: number,
   pageSize: number = PAGE_SIZE,
+  signal?: AbortSignal,
 ): Promise<PagedResult<T>> {
   const rows: T[] = [];
   let pages = 0;
 
   while (rows.length < max) {
+    throwIfAborted(signal);
     const want = Math.min(pageSize, max - rows.length);
     const from = rows.length;
-    const { data, error } = await build().range(from, from + want - 1);
+    const { data, error } = await attachAbortSignal(build().range(from, from + want - 1), signal);
+    throwIfAborted(signal);
     pages += 1;
     if (error) throw new Error(error.message);
     const batch = (data ?? []) as T[];
@@ -61,6 +81,8 @@ export async function pagedSelect<T>(
 
   // We stopped because we hit `max`. Ask for one more row to find out whether
   // the window genuinely ended there or we are truncating.
-  const { data: probe } = await build().range(max, max);
+  throwIfAborted(signal);
+  const { data: probe } = await attachAbortSignal(build().range(max, max), signal);
+  throwIfAborted(signal);
   return { rows, truncated: (probe ?? []).length > 0, pages: pages + 1 };
 }

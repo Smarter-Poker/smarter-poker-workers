@@ -53,4 +53,36 @@ describe('pagedSelect', () => {
       ({ range: () => Promise.resolve({ data: null, error: { message: 'boom' } }) }) as never;
     await expect(pagedSelect(build, 5000)).rejects.toThrow('boom');
   });
+
+  it('aborts immediately before querying and forwards AbortSignal to queries supporting abortSignal()', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('deadline exceeded'));
+    const rangeSpy = vi.fn();
+    await expect(
+      pagedSelect(() => ({ range: rangeSpy }) as never, 5000, PAGE_SIZE, preAborted.signal),
+    ).rejects.toThrow('deadline exceeded');
+    expect(rangeSpy).not.toHaveBeenCalled();
+
+    const live = new AbortController();
+    const seenSignals: AbortSignal[] = [];
+    let calls = 0;
+    const build = () =>
+      ({
+        range: () => ({
+          abortSignal: (s: AbortSignal) => {
+            seenSignals.push(s);
+            calls += 1;
+            if (calls === 2) live.abort(new Error('mid-scan abort'));
+            return Promise.resolve({
+              data: Array.from({ length: PAGE_SIZE }, (_, i) => ({ i })),
+              error: null,
+            });
+          },
+        }),
+      }) as never;
+
+    await expect(pagedSelect(build, 5000, PAGE_SIZE, live.signal)).rejects.toThrow('mid-scan abort');
+    expect(calls).toBe(2);
+    expect(seenSignals).toEqual([live.signal, live.signal]);
+  });
 });

@@ -8,6 +8,7 @@ import {
   balancedVideoPriority,
   balancedVideoTypes,
   canPublishQuoteCardVideo,
+  commitQuoteCardSlot,
   isQuoteCardVideoClip,
   isQuoteCardVideoContext,
   QUOTE_CARD_MAX_HORSES,
@@ -15,7 +16,10 @@ import {
   quoteCardAllowedHorses,
   readRecentVideoContext,
   recentHasQuoteCard,
+  releaseQuoteCardSlot,
+  tryReserveQuoteCardSlot,
   videoFeedConcentration,
+  type QuoteCardRunState,
 } from './VideoFeedBalance.js';
 import type { SupplyClip } from './ClipSupply.js';
 const clip=(title:string,source='PokerGO',duration=60):SupplyClip=>({id:'clip',video_id:'AAAAAAAAAAA',source_url:'https://youtube.com/watch?v=AAAAAAAAAAA',source,title,category:'poker',oembed_ok:true,duration_seconds:duration});
@@ -140,5 +144,36 @@ describe('quote-card video cohort and anti-back-to-back laws', () => {
       recentStatus: 'unknown',
       quoteCardPostedInRun: 0,
     })).toBe(false);
+
+    // An in-flight reservation by a sibling lane also blocks a 2nd concurrent lane
+    expect(canPublishQuoteCardVideo({
+      profileId: allowedId,
+      fleet: fleet1000,
+      recent: [],
+      recentStatus: 'ok',
+      quoteCardPostedInRun: 0,
+      quoteCardReservedInRun: 1,
+    })).toBe(false);
+  });
+
+  it('synchronously reserves, releases on non-publish, and commits at most 1 quote-card slot per run', () => {
+    const state: QuoteCardRunState = { posted: 0, reserved: 0 };
+    expect(tryReserveQuoteCardSlot(state)).toBe(true);
+    expect(state).toEqual({ posted: 0, reserved: 1 });
+    // Second concurrent lane fails immediately while first holds the reservation
+    expect(tryReserveQuoteCardSlot(state)).toBe(false);
+    expect(state).toEqual({ posted: 0, reserved: 1 });
+
+    // Releasing on caption/publish failure frees the slot for a later horse
+    releaseQuoteCardSlot(state);
+    expect(state).toEqual({ posted: 0, reserved: 0 });
+    expect(tryReserveQuoteCardSlot(state)).toBe(true);
+    expect(state).toEqual({ posted: 0, reserved: 1 });
+
+    // Committing converts reservation into posted = 1 and permanently blocks further reservations
+    commitQuoteCardSlot(state);
+    expect(state).toEqual({ posted: 1, reserved: 0 });
+    expect(tryReserveQuoteCardSlot(state)).toBe(false);
+    expect(tryReserveQuoteCardSlot(null)).toBe(false);
   });
 });

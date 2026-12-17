@@ -1012,4 +1012,40 @@ describe('quote-card video cohort and anti-back-to-back enforcement in publisher
     expect(res.success).toBe(false);
     expect(res.skipped).toBe('supply_exhausted');
   });
+
+  it('prevents concurrent CONCURRENCY=3 cohort lanes from publishing more than 1 quote-card video in parallel', async () => {
+    const allowedIds = [...quoteCardAllowedHorses(fleet20)];
+    expect(allowedIds.length).toBe(3);
+    const cohortHorses = allowedIds.map((id) => fleet20.find((h) => h.profile_id === id)!);
+    const supply: SharedHorseVideoSupply = {
+      poker: [galfondClip, galfondClip2],
+      sports: [],
+      recent: [],
+      recentStatus: 'ok',
+      quoteCardRunState: { posted: 0, reserved: 0 },
+    };
+
+    const results = await Promise.all(
+      cohortHorses.map((h) =>
+        publishVideoForHorse(h, {
+          fleet: fleet20,
+          now: NOW,
+          slot: SLOT,
+          skipGuard: true,
+          allowedTypes: ['poker'],
+          sharedSupply: supply,
+        }),
+      ),
+    );
+
+    const galfondPublishes = db.rpcCalls.filter(
+      (c) =>
+        c.name === 'publish_horse_video_reel'
+        && (c.args.p_metadata as Record<string, unknown>)?.clip_source === 'Phil Galfond',
+    );
+    expect(galfondPublishes).toHaveLength(1);
+    expect(results.filter((r) => r.success)).toHaveLength(1);
+    expect(supply.quoteCardRunState?.posted).toBe(1);
+    expect(supply.quoteCardRunState?.reserved ?? 0).toBe(0);
+  });
 });

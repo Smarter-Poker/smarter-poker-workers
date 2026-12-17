@@ -128,7 +128,7 @@ export async function horsePosts(c: Context) {
   const startedAt = Date.now();
   const now = new Date();
   try {
-    if (!(await engineEnabled())) {
+    if (!(await engineEnabled({ fresh: true }))) {
       return c.json({ success: true, skipped: 'engine_disabled', timestamp: now.toISOString() });
     }
 
@@ -260,12 +260,15 @@ export async function horsePosts(c: Context) {
     // with the code. Bounded, self-healing, and it never blocks a publish.
     // Skip when halted, unknown, deadlineHit, or < STYLE_SYNC_MIN_REMAINING_MS
     // remain before DEADLINE_MS.
-    const remainingBeforeDeadlineMs = DEADLINE_MS - (Date.now() - startedAt);
+    const deadlineAt = startedAt + DEADLINE_MS;
+    const remainingBeforeDeadlineMs = deadlineAt - Date.now();
     const skipStyleSync = Boolean(run.halt)
       || run.unknown
       || run.deadlineHit
       || remainingBeforeDeadlineMs < STYLE_SYNC_MIN_REMAINING_MS;
-    const styles = skipStyleSync ? { updated: 0 } : await syncStyleSheets(fleet);
+    const styles = skipStyleSync
+      ? { updated: 0 }
+      : await syncStyleSheets(fleet, undefined, { deadlineAt });
 
     const posted = results.filter((r) => r.success);
     const failed = results.filter((r) => !r.success && !r.skipped);

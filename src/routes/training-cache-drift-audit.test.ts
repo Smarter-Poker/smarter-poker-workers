@@ -2,13 +2,15 @@ import { readFile } from 'node:fs/promises';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const rpc = vi.fn();
+const getSupabaseWithTimeout = vi.fn(() => ({ rpc }));
 
 vi.mock('../lib/supabase.js', () => ({
-  getSupabase: () => ({ rpc }),
+  getSupabaseWithTimeout: (timeoutMs: number) => getSupabaseWithTimeout(timeoutMs),
 }));
 
 import {
   TRAINING_CACHE_AUDIT_RPC,
+  TRAINING_CACHE_AUDIT_TIMEOUT_MS,
   isTrainingCacheAuditResult,
   trainingCacheDriftAudit,
 } from './training-cache-drift-audit.js';
@@ -51,14 +53,17 @@ function makeContext() {
 describe('GET/POST /cron/training-cache-drift-audit', () => {
   beforeEach(() => {
     rpc.mockReset();
+    getSupabaseWithTimeout.mockClear();
   });
 
-  it('calls the canonical audit RPC and reports a healthy run', async () => {
+  it('calls the canonical audit RPC with a 30s timeout client (>25s statement_timeout) and reports a healthy run', async () => {
+    expect(TRAINING_CACHE_AUDIT_TIMEOUT_MS).toBe(30_000);
     rpc.mockResolvedValue({ data: healthyAudit, error: null });
     const context = makeContext();
 
     await trainingCacheDriftAudit(context);
 
+    expect(getSupabaseWithTimeout).toHaveBeenCalledWith(30_000);
     expect(rpc).toHaveBeenCalledWith(TRAINING_CACHE_AUDIT_RPC, {});
     expect(context.captured.status).toBe(200);
     expect(context.captured.body).toMatchObject({

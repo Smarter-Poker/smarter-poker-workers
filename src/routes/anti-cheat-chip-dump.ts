@@ -45,14 +45,18 @@ export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
 interface ChipDumpRpcRow {
-  giver: string;
-  receiver: string;
-  hands_together: number | string;
-  giver_losses_to_receiver: number | string;
-  net_transfer: number | string;
-  giver_total_hands: number | string;
-  giver_total_wins: number | string;
-  hands_scanned: number | string;
+  giver?: string | null;
+  receiver?: string | null;
+  giver_id?: string | null;
+  receiver_id?: string | null;
+  hands_together?: number | string | null;
+  giver_losses_to_receiver?: number | string | null;
+  giver_wins_vs_receiver?: number | string | null;
+  net_transfer?: number | string | null;
+  giver_total_hands?: number | string | null;
+  giver_total_wins?: number | string | null;
+  hands_scanned?: number | string | null;
+  hands_truncated?: boolean | null;
 }
 
 interface ScanResult {
@@ -125,16 +129,23 @@ export async function antiCheatChipDump(c: Context) {
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
-  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
-  result.pairs_scanned = rpcRows.length;
+  const firstRow = rpcRows[0];
+  const handsScanned = Number(firstRow?.hands_scanned ?? 0);
+  const handsTruncated =
+    typeof firstRow?.hands_truncated === 'boolean'
+      ? firstRow.hands_truncated
+      : handsScanned >= MAX_SCAN_HANDS;
 
   // Evaluate each aggregated pair against thresholds and build candidate flag rows.
+  // Skip zero-finding metadata sentinel rows (where giver/receiver are null).
   const candidates: ChipDumpFlagCandidate[] = [];
   for (const row of rpcRows) {
-    const giver = String(row.giver ?? '');
-    const receiver = String(row.receiver ?? '');
+    const rawGiver = row.giver ?? row.giver_id;
+    const rawReceiver = row.receiver ?? row.receiver_id;
+    const giver = typeof rawGiver === 'string' ? rawGiver.trim() : '';
+    const receiver = typeof rawReceiver === 'string' ? rawReceiver.trim() : '';
     if (!giver || !receiver || giver === receiver) continue;
+    result.pairs_scanned += 1;
 
     const handsTogether = Number(row.hands_together ?? 0);
     const giverLosses = Number(row.giver_losses_to_receiver ?? 0);
@@ -147,11 +158,18 @@ export async function antiCheatChipDump(c: Context) {
     if (lossRatio < MIN_LOSS_RATIO) continue;
     if (netTransfer < MIN_NET_CHIPS) continue;
 
-    // Round 69 fix: compute giver's win rate EXCLUDING the contaminated pair.
+    // Round 69 + Wave 3 fix: compute giver's win rate EXCLUDING the contaminated
+    // pair. Subtract giver_wins_vs_receiver when provided and clamp to [0, 1] so
+    // the rate can never exceed 1.0 even against legacy RPC payloads.
     const handsExcludingPair = giverTotalHands - handsTogether;
-    const winsExcludingPair = giverTotalWins;
+    const winsExcludingPair =
+      row.giver_wins_vs_receiver != null
+        ? Math.max(0, giverTotalWins - Number(row.giver_wins_vs_receiver))
+        : Math.max(0, giverTotalWins);
     const giverWinRateExcludingPair =
-      handsExcludingPair > 0 ? winsExcludingPair / handsExcludingPair : 0;
+      handsExcludingPair > 0
+        ? Math.min(1, Math.max(0, winsExcludingPair / handsExcludingPair))
+        : 0;
     const severity = giverWinRateExcludingPair >= 0.5 ? 'critical' : 'high';
 
     for (const playerId of [giver, receiver]) {
@@ -181,7 +199,10 @@ export async function antiCheatChipDump(c: Context) {
   }
 
   // Batched dedupe SELECT + bulk INSERT (replaces N+1 per-player serial queries).
-  if (candidates.length > 0 && !deadlineHit) {
+  let incompleteWrites = false;
+  if (candidates.length > 0 && deadlineHit) {
+    incompleteWrites = true;
+  } else if (candidates.length > 0) {
     const uniquePlayerIds = [...new Set(candidates.map((cand) => cand.playerId))];
     // Round 69 fix preserved: dedupe by (player_id, flag_type, counterparty_user_id)
     // so a multi-target dumper gets a separate flag per receiver.
@@ -192,6 +213,7 @@ export async function antiCheatChipDump(c: Context) {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
         deadlineHit = true;
+        incompleteWrites = true;
         break;
       }
       const chunk = uniquePlayerIds.slice(i, i + FLAG_BATCH_SIZE);
@@ -226,6 +248,7 @@ export async function antiCheatChipDump(c: Context) {
       } catch (err) {
         if (err instanceof DeadlineExceededError) {
           deadlineHit = true;
+          incompleteWrites = true;
           break;
         }
         result.errors.push(`dedupe batch: ${(err as Error).message}`);
@@ -246,11 +269,14 @@ export async function antiCheatChipDump(c: Context) {
 
     if (scanWindow.dryRun) {
       result.flags_written += toInsert.length;
-    } else if (toInsert.length > 0 && !deadlineHit) {
+    } else if (toInsert.length > 0 && deadlineHit) {
+      incompleteWrites = true;
+    } else if (toInsert.length > 0) {
       for (let i = 0; i < toInsert.length; i += FLAG_BATCH_SIZE) {
         const remainingMs = deadlineAt - Date.now();
         if (remainingMs <= 0) {
           deadlineHit = true;
+          incompleteWrites = true;
           break;
         }
         const batch = toInsert.slice(i, i + FLAG_BATCH_SIZE);
@@ -268,6 +294,7 @@ export async function antiCheatChipDump(c: Context) {
         } catch (err) {
           if (err instanceof DeadlineExceededError) {
             deadlineHit = true;
+            incompleteWrites = true;
             break;
           }
           result.errors.push(`bulk insert (${batch.length} rows): ${(err as Error).message}`);
@@ -276,8 +303,9 @@ export async function antiCheatChipDump(c: Context) {
     }
   }
 
-  return c.json({
-    ok: result.errors.length === 0,
+  const ok = result.errors.length === 0 && !incompleteWrites;
+  const payload = {
+    ok,
     detector_rpc: 'detect_chip_dump_v1',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
@@ -290,5 +318,6 @@ export async function antiCheatChipDump(c: Context) {
     duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,
     ...result,
-  });
+  };
+  return ok ? c.json(payload) : c.json(payload, 503);
 }

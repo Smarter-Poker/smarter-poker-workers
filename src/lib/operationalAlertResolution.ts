@@ -24,7 +24,7 @@ export interface ResolveOpenAlertsOptions {
   /** Optional predicate to filter which unresolved firing rows should be resolved. */
   shouldResolve?: (row: OpenAlertRow) => boolean;
   /** Builds the resolved twin payload (excluding `resolves`, which is always injected). */
-  buildPayload: (row: OpenAlertRow) => Record<string, unknown>;
+  buildPayload: (row: OpenAlertRow) => Record<string, unknown> | Promise<Record<string, unknown>>;
   nowMs?: number;
 }
 
@@ -141,7 +141,7 @@ export async function resolveOpenOperationalAlerts(
 
         const twinKey = resolvedTwinEventKey(row.event_key);
         const payload = {
-          ...buildPayload(row),
+          ...(await buildPayload(row)),
           resolves: row.event_key,
         };
         const receipt = await recordOperationalAlert({

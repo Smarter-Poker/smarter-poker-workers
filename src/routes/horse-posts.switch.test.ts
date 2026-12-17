@@ -127,8 +127,9 @@ describe('turning the engine off stops a run in flight', () => {
       posted: CONCURRENCY,
       not_attempted: 6 - CONCURRENCY,
     });
-    // Entry check + 1 deduplicated fresh refresh across lanes (not 6 serial reads).
+    // Entry check (fresh!) + 1 deduplicated fresh refresh across lanes (not 6 serial reads).
     expect(m.engineSwitch).toHaveBeenCalledTimes(2);
+    expect(m.engineSwitch.mock.calls[0]![0]).toEqual({ fresh: true });
     expect(m.engineSwitch.mock.calls[1]![0]).toEqual({ fresh: true });
     // An engine that is off writes nothing more, not even style sheets.
     expect(m.syncStyleSheets).not.toHaveBeenCalled();
@@ -177,8 +178,9 @@ describe('turning the engine off stops a run in flight', () => {
     expect(CONCURRENCY).toBe(3);
     expect(peakInFlight).toBe(3);
     expect(m.publishForHorse).toHaveBeenCalledTimes(7);
-    // Entry check only — all 7 horses finished inside the 10s switch TTL.
+    // Entry check only (fresh!) — all 7 horses finished inside the 10s switch TTL.
     expect(m.engineSwitch).toHaveBeenCalledTimes(1);
+    expect(m.engineSwitch.mock.calls[0]![0]).toEqual({ fresh: true });
     expect(r.body).toMatchObject({
       stopped: null,
       attempted: 7,
@@ -188,6 +190,9 @@ describe('turning the engine off stops a run in flight', () => {
       cap_hit: false,
     });
     expect(m.syncStyleSheets).toHaveBeenCalledTimes(1);
+    expect(m.syncStyleSheets.mock.calls[0]![2]).toEqual({
+      deadlineAt: expect.any(Number),
+    });
   });
 });
 

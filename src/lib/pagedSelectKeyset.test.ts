@@ -229,6 +229,63 @@ describe('a single page cannot hang the whole read', () => {
     ).rejects.toThrow(/page 2 .* did not answer within 40ms/);
     expect(call).toBe(2);
   });
+
+  it('catches budget-clamped DeadlineExceededError after page 1 and returns hitBudget: true instead of throwing', async () => {
+    // Wave 2 regression: when remaining budgetMs - elapsed is smaller than
+    // basePageDeadlineMs (30s) and a healthy page runs past the remaining
+    // slice, catching DeadlineExceededError preserves page 1 rows & cursorEnd
+    // instead of discarding progress and failing with HTTP 500.
+    let call = 0;
+    const folded: string[] = [];
+    const res = await pagedSelectKeyset<Row>(
+      () => {
+        call += 1;
+        const pageNum = call;
+        return {
+          limit: () =>
+            new Promise((resolve) => {
+              const delayMs = pageNum === 1 ? 25 : 80;
+              setTimeout(() => {
+                resolve({
+                  data: Array.from({ length: 10 }, (_, i) => ({
+                    id: `id-${pageNum}-${String(i).padStart(2, '0')}`,
+                    created_at: new Date(1_700_000_000_000 + (pageNum * 100 + i) * 1000).toISOString(),
+                    n: pageNum * 100 + i,
+                  })),
+                  error: null,
+                });
+              }, delayMs);
+            }),
+        } as any;
+      },
+      {
+        maxRows: 100,
+        budgetMs: 60,
+        pageSize: 10,
+        onPage: (batch) => {
+          for (const row of batch) folded.push(row.id);
+        },
+      },
+    );
+
+    expect(call).toBe(2);
+    expect(res.hitBudget).toBe(true);
+    expect(res.hitRowCap).toBe(false);
+    expect(res.complete).toBe(false);
+    expect(res.pages).toBe(1);
+    expect(res.count).toBe(10);
+    expect(folded).toHaveLength(10);
+    expect(res.cursorEnd).toBe(new Date(1_700_000_000_000 + 109 * 1000).toISOString());
+  });
+
+  it('still rethrows DeadlineExceededError when the very first page times out under a tight budget', async () => {
+    await expect(
+      pagedSelectKeyset<Row>(
+        () => ({ limit: () => new Promise(() => {}) }) as any,
+        { maxRows: 100, budgetMs: 30, pageSize: 10 },
+      ),
+    ).rejects.toThrow(/page 1 .* did not answer within/);
+  });
 });
 
 describe('onPage keeps peak memory flat in maxRows', () => {

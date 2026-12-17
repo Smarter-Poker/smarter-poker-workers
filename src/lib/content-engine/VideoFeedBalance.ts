@@ -66,24 +66,58 @@ export function recentHasQuoteCard(
   return recent.slice(0, windowSize).some((item) => isQuoteCardVideoContext(item));
 }
 
+export interface QuoteCardRunState {
+  posted: number;
+  /** Synchronous in-flight reservation count preventing CONCURRENCY > 1 lanes from racing past the cap. */
+  reserved?: number;
+}
+
 export interface QuoteCardGateInput {
   profileId: string;
   fleet: ReadonlyArray<{ profile_id?: string | null }>;
   recent?: readonly RecentVideoContext[];
   recentStatus?: 'ok' | 'unknown';
   quoteCardPostedInRun?: number;
+  quoteCardReservedInRun?: number;
+}
+
+/**
+ * Synchronous atomic reservation for the single per-run quote-card slot.
+ * Because JavaScript executes synchronously between `await` points, checking
+ * `posted + reserved >= 1` and incrementing `reserved` in one step ensures
+ * concurrent publisher lanes (`CONCURRENCY = 3`) can never publish 2 quote-card
+ * videos in the same run.
+ */
+export function tryReserveQuoteCardSlot(state?: QuoteCardRunState | null): boolean {
+  if (!state) return false;
+  const posted = state.posted ?? 0;
+  const reserved = state.reserved ?? 0;
+  if (posted + reserved >= 1) return false;
+  state.reserved = reserved + 1;
+  return true;
+}
+
+export function releaseQuoteCardSlot(state?: QuoteCardRunState | null): void {
+  if (!state) return;
+  state.reserved = Math.max(0, (state.reserved ?? 0) - 1);
+}
+
+export function commitQuoteCardSlot(state?: QuoteCardRunState | null): void {
+  if (!state) return;
+  state.reserved = Math.max(0, (state.reserved ?? 0) - 1);
+  state.posted = (state.posted ?? 0) + 1;
 }
 
 /**
  * Fail-closed gate for quote-card style video clips:
  * 1. Durable recent feed context must not be `unknown`.
- * 2. At most 1 quote-card clip may be published per scheduled run.
+ * 2. At most 1 quote-card clip may be posted or reserved in flight per scheduled run.
  * 3. Horse must belong to the deterministic 1-3 horse cohort from `fleet`.
  * 4. None of the last QUOTE_CARD_MIN_GAP_POSTS (5) horse video posts may be a quote-card clip.
  */
 export function canPublishQuoteCardVideo(input: QuoteCardGateInput): boolean {
   if (input.recentStatus === 'unknown') return false;
-  if ((input.quoteCardPostedInRun ?? 0) >= 1) return false;
+  if ((input.quoteCardPostedInRun ?? 0) + (input.quoteCardReservedInRun ?? 0) >= 1) return false;
   if (!quoteCardAllowedHorses(input.fleet).has(input.profileId)) return false;
   if (recentHasQuoteCard(input.recent ?? [], QUOTE_CARD_MIN_GAP_POSTS)) return false;
   return true;

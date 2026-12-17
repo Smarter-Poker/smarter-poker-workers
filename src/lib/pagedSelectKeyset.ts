@@ -38,7 +38,7 @@
  * anything and never would be" gap scanWindow.ts was written to close.
  */
 import type { PostgrestFilterBuilder } from '@supabase/postgrest-js';
-import { withDeadline } from './withDeadline.js';
+import { DeadlineExceededError, withDeadline } from './withDeadline.js';
 
 export const PAGE_SIZE = 1000;
 
@@ -185,15 +185,32 @@ export async function pagedSelectKeyset<T extends KeysetRow>(
     }
 
     const want = Math.min(pageSize, opts.maxRows - count);
+    const basePageDeadlineMs = opts.pageDeadlineMs ?? DEFAULT_PAGE_DEADLINE_MS;
+    const remainingBudgetMs = opts.budgetMs - elapsed;
+    const clampedByBudget = remainingBudgetMs < basePageDeadlineMs;
     const pageDeadlineMs = Math.min(
-      opts.pageDeadlineMs ?? DEFAULT_PAGE_DEADLINE_MS,
-      Math.max(1, opts.budgetMs - elapsed),
+      basePageDeadlineMs,
+      Math.max(1, remainingBudgetMs),
     );
-    const { data, error } = await withDeadline(
-      build(cursorCreatedAt, cursorId).limit(want),
-      pageDeadlineMs,
-      `page ${pages + 1} (${want} rows after ${cursorCreatedAt ?? 'the window start'})`,
-    );
+    let data: unknown;
+    let error: { message: string } | null;
+    try {
+      ({ data, error } = await withDeadline(
+        build(cursorCreatedAt, cursorId).limit(want),
+        pageDeadlineMs,
+        `page ${pages + 1} (${want} rows after ${cursorCreatedAt ?? 'the window start'})`,
+      ));
+    } catch (err) {
+      if (
+        err instanceof DeadlineExceededError
+        && pages > 0
+        && (clampedByBudget || now() - started >= opts.budgetMs)
+      ) {
+        hitBudget = true;
+        break;
+      }
+      throw err;
+    }
     pages += 1;
     if (error) throw new Error(error.message);
 

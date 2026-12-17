@@ -180,7 +180,14 @@ const CATEGORY_THEME_FALLBACK: Record<string, string> = {
 
 type GrokThemeOutcome =
   | { theme: string; usedXai: boolean; xaiFailed: false }
-  | { theme: null; usedXai: true; xaiFailed: true; error: string };
+  | {
+      theme: null;
+      usedXai: true;
+      xaiFailed: true;
+      abortedByParent: boolean;
+      timedOut: boolean;
+      error: string;
+    };
 
 interface ClassifyThemeOptions {
   apiKey?: string | null;
@@ -209,7 +216,14 @@ async function classifyThemeViaGrok(
     return { theme: CATEGORY_THEME_FALLBACK[category] ?? 'general', usedXai: false, xaiFailed: false };
   }
   if (opts.signal?.aborted) {
-    return { theme: null, usedXai: true, xaiFailed: true, error: 'aborted' };
+    return {
+      theme: null,
+      usedXai: true,
+      xaiFailed: true,
+      abortedByParent: true,
+      timedOut: false,
+      error: 'aborted',
+    };
   }
 
   const ctrl = new AbortController();
@@ -217,9 +231,13 @@ async function classifyThemeViaGrok(
     XAI_THEME_TIMEOUT_MS,
     Math.max(1, opts.timeoutMs ?? XAI_THEME_TIMEOUT_MS),
   );
+  let timedOut = false;
   const onParentAbort = () => ctrl.abort(opts.signal?.reason);
   opts.signal?.addEventListener('abort', onParentAbort, { once: true });
-  const timer = setTimeout(() => ctrl.abort(new Error(`xAI timeout after ${effectiveTimeoutMs}ms`)), effectiveTimeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort(new Error(`xAI timeout after ${effectiveTimeoutMs}ms`));
+  }, effectiveTimeoutMs);
 
   try {
     const fetchFn = opts.fetchImpl ?? fetch;
@@ -243,7 +261,14 @@ async function classifyThemeViaGrok(
     });
 
     if (!res.ok) {
-      return { theme: null, usedXai: true, xaiFailed: true, error: `xAI HTTP ${res.status}` };
+      return {
+        theme: null,
+        usedXai: true,
+        xaiFailed: true,
+        abortedByParent: Boolean(opts.signal?.aborted),
+        timedOut: false,
+        error: `xAI HTTP ${res.status}`,
+      };
     }
 
     const data = (await res.json()) as {
@@ -271,7 +296,14 @@ async function classifyThemeViaGrok(
       : err instanceof Error
         ? err.message
         : String(err);
-    return { theme: null, usedXai: true, xaiFailed: true, error: reason };
+    return {
+      theme: null,
+      usedXai: true,
+      xaiFailed: true,
+      abortedByParent: Boolean(opts.signal?.aborted),
+      timedOut,
+      error: reason,
+    };
   } finally {
     clearTimeout(timer);
     opts.signal?.removeEventListener('abort', onParentAbort);
@@ -289,7 +321,7 @@ export interface ThemeBackfillDeps {
 }
 
 export interface ThemeBackfillResult {
-  status: 200 | 500;
+  status: 200 | 500 | 503;
   body: Record<string, unknown>;
 }
 
@@ -371,22 +403,27 @@ export async function runTriviaThemeBackfill(deps: ThemeBackfillDeps = {}): Prom
           theme = subText || (CATEGORY_THEME_FALLBACK[row.category] ?? 'general');
         } else {
           // Unknown source — classify via Grok with bounded timeout + run abort signal
+          const remainingBeforeCall = deadlineAt - now();
+          const clampedToDeadline = remainingBeforeCall < XAI_THEME_TIMEOUT_MS;
           const classified = await classifyThemeViaGrok(row.question, row.category, {
             apiKey: deps.apiKey,
-            timeoutMs: Math.max(1, deadlineAt - now()),
+            timeoutMs: Math.max(1, remainingBeforeCall),
             signal: runController.signal,
             fetchImpl: deps.fetchImpl,
           });
           if (classified.xaiFailed) {
-            failed += 1;
-            errors.push(`${row.id}: ${classified.error}`);
-            if (deadlineHit || now() >= deadlineAt) {
+            if (deadlineHit || now() >= deadlineAt || (classified.timedOut && clampedToDeadline)) {
               deadlineHit = true;
               if (!runController.signal.aborted) {
                 runController.abort(new Error('trivia-theme-backfill deadline exceeded'));
               }
               return;
             }
+            if (classified.abortedByParent || circuitOpen || runController.signal.aborted) {
+              return;
+            }
+            failed += 1;
+            errors.push(`${row.id}: ${classified.error}`);
             xaiFailures += 1;
             consecutiveXaiFailures += 1;
             if (consecutiveXaiFailures >= maxConsecutiveXaiFailures && !circuitOpen) {
@@ -394,6 +431,7 @@ export async function runTriviaThemeBackfill(deps: ThemeBackfillDeps = {}): Prom
               if (!runController.signal.aborted) {
                 runController.abort(new Error('xAI circuit breaker open'));
               }
+              return;
             }
             continue;
           }
@@ -438,10 +476,11 @@ export async function runTriviaThemeBackfill(deps: ThemeBackfillDeps = {}): Prom
   }
 
   const completedMs = now();
+  const ok = failed === 0 && !circuitOpen;
   return {
-    status: 200,
+    status: ok ? 200 : 503,
     body: {
-      ok: failed === 0 && !circuitOpen,
+      ok,
       started_at: startedAt,
       completed_at: new Date(completedMs).toISOString(),
       scanned: questions.length,

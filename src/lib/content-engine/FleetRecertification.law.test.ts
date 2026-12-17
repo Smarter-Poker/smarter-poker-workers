@@ -102,7 +102,8 @@ describe('quality controls fail closed', () => {
     for (const [name, handlerMarker, firstMutation] of routes) {
       const route = routeSource(name);
       const handler = route.slice(route.indexOf(handlerMarker));
-      const gate = handler.indexOf('if (!(await engineEnabled()))');
+      const gateMatch = handler.match(/if \(!\(await engineEnabled\((?:\{ fresh: true \})?\)\)\)/);
+      const gate = gateMatch?.index ?? -1;
       expect(gate, `${name} is missing the master gate`).toBeGreaterThan(-1);
       expect(
         handler.indexOf(firstMutation),
@@ -192,7 +193,7 @@ describe('fleet duplicate protection lives in the database', () => {
     const calls = publisher.split('await publishHorseVideoAtomically({').slice(1);
     expect(calls).toHaveLength(1);
     const call = calls[0]!;
-    const metadata = call.match(/metadata: \{[\s\S]*?\n      \}/)?.[0] ?? '';
+    const metadata = call.match(/metadata: \{[\s\S]*?\n\s+\}/)?.[0] ?? '';
     expect(metadata).toMatch(/publication_key: publicationKey/);
     // The RPC has no publication_key argument; the reserved column stays NULL.
     expect(call.slice(0, call.indexOf('});')).replace(metadata, '')).not.toMatch(/publication_key/);

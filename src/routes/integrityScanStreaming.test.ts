@@ -31,6 +31,7 @@ interface RpcFixtureOpts {
   rpcError?: { message: string } | null;
   existing?: object[];
   dedupeError?: { message: string } | null;
+  insertError?: { message: string } | null;
   onRpcCall?: () => void;
 }
 
@@ -41,6 +42,7 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
     rpcError = null,
     existing = [],
     dedupeError = null,
+    insertError = null,
     onRpcCall,
   } = opts;
   const calls: Array<[string, ...unknown[]]> = [];
@@ -84,6 +86,7 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
     query.insert = async (payload: object | object[]) => {
       const batch = Array.isArray(payload) ? payload : [payload];
       insertBatches.push(batch);
+      if (insertError) return { error: insertError };
       flags.push(...batch);
       return { error: null };
     };
@@ -302,7 +305,7 @@ describe.each([
       );
     });
 
-    it('fails closed on batched dedupe error without blindly inserting un-deduped flags', async () => {
+    it('fails closed with HTTP 503 on batched dedupe error without blindly inserting un-deduped flags', async () => {
       const db = rpcDbFixture({
         rpcName,
         rpcRows: singleRowFactory(),
@@ -318,10 +321,31 @@ describe.each([
           flags_written: 0,
           errors: ['dedupe batch: dedupe timeout'],
         }),
+        503,
       );
     });
 
-    it('stops cleanly and skips writes with deadline_hit when DEADLINE_MS elapses during RPC', async () => {
+    it('returns HTTP 503 when bulk flag INSERT fails', async () => {
+      const db = rpcDbFixture({
+        rpcName,
+        rpcRows: singleRowFactory(),
+        insertError: { message: 'insert rejected' },
+      });
+      const c = makeContext();
+      await handler(c);
+
+      expect(db.flags).toEqual([]);
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ok: false,
+          flags_written: 0,
+          errors: [expect.stringContaining('insert rejected')],
+        }),
+        503,
+      );
+    });
+
+    it('returns HTTP 503 and skips writes with deadline_hit when DEADLINE_MS elapses with pending candidates', async () => {
       let now = 1_700_000_000_000;
       vi.spyOn(Date, 'now').mockImplementation(() => now);
       const db = rpcDbFixture({
@@ -338,8 +362,33 @@ describe.each([
       expect(db.flags).toEqual([]);
       expect(c.json).toHaveBeenCalledWith(
         expect.objectContaining({
-          ok: true,
+          ok: false,
           hands_scanned: 1004,
+          deadline_hit: true,
+          flags_written: 0,
+        }),
+        503,
+      );
+    });
+
+    it('returns HTTP 200 when DEADLINE_MS elapses on a clean 0-candidate scan', async () => {
+      let now = 1_700_000_000_000;
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const db = rpcDbFixture({
+        rpcName,
+        rpcRows: [],
+        onRpcCall: () => {
+          now += expectedDeadlineMs + 1;
+        },
+      });
+      const c = makeContext();
+      await handler(c);
+
+      expect(db.dedupeSelectCount).toBe(0);
+      expect(db.flags).toEqual([]);
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ok: true,
           deadline_hit: true,
           flags_written: 0,
         }),
@@ -396,5 +445,115 @@ describe('chip-dump multi-target counterparty dedupe and targeted critical tier'
     expect(c.json).toHaveBeenCalledWith(
       expect.objectContaining({ ok: true, flags_written: 2, flags_skipped_existing: 2 }),
     );
+  });
+
+  it('supports zero-finding metadata sentinel rows from upgraded SQL RPCs without scoring null pairs or users', async () => {
+    const chipDb = rpcDbFixture({
+      rpcName: 'detect_chip_dump_v1',
+      rpcRows: [
+        {
+          giver: null,
+          receiver: null,
+          giver_id: null,
+          receiver_id: null,
+          hands_together: null,
+          giver_losses_to_receiver: null,
+          net_transfer: null,
+          giver_total_hands: null,
+          giver_total_wins: null,
+          hands_scanned: 48_320,
+          hands_truncated: true,
+        },
+      ],
+    });
+    const cChip = makeContext();
+    await antiCheatChipDump(cChip);
+
+    expect(chipDb.flags).toEqual([]);
+    expect(chipDb.dedupeSelectCount).toBe(0);
+    expect(cChip.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ok: true,
+        hands_scanned: 48_320,
+        hands_truncated: true,
+        pairs_scanned: 0,
+        flags_written: 0,
+      }),
+    );
+
+    const botDb = rpcDbFixture({
+      rpcName: 'detect_bot_timing_v1',
+      rpcRows: [
+        {
+          user_id: null,
+          sample_count: null,
+          mean_ms: null,
+          std_ms: null,
+          hands_scanned: 19_500,
+          hands_truncated: true,
+          users_scanned: 412,
+        },
+      ],
+    });
+    const cBot = makeContext();
+    await antiCheatBotTiming(cBot);
+
+    expect(botDb.flags).toEqual([]);
+    expect(botDb.dedupeSelectCount).toBe(0);
+    expect(cBot.json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ok: true,
+        hands_scanned: 19_500,
+        hands_truncated: true,
+        users_scanned: 412,
+        flags_written: 0,
+      }),
+    );
+  });
+
+  it('clamps giverWinRateExcludingPair to <= 1.0 and subtracts giver_wins_vs_receiver when provided', async () => {
+    const db = rpcDbFixture({
+      rpcName: 'detect_chip_dump_v1',
+      rpcRows: [
+        // Legacy payload where giver_total_wins > handsExcludingPair would previously exceed 1.0
+        {
+          giver: 'giver-clamped',
+          receiver: 'receiver-clamped',
+          hands_together: 50,
+          giver_losses_to_receiver: 45,
+          net_transfer: 12_000,
+          giver_total_hands: 70, // handsExcludingPair = 20
+          giver_total_wins: 25,  // 25 / 20 = 1.25 -> must clamp to 1.0
+          hands_scanned: 500,
+        },
+        // Upgraded payload providing giver_wins_vs_receiver explicitly
+        {
+          giver_id: 'giver-exact',
+          receiver_id: 'receiver-exact',
+          hands_together: 50,
+          giver_losses_to_receiver: 45,
+          giver_wins_vs_receiver: 5,
+          net_transfer: 12_000,
+          giver_total_hands: 150, // handsExcludingPair = 100
+          giver_total_wins: 45,   // (45 - 5) / 100 = 0.40 -> high (not critical!)
+          hands_scanned: 500,
+        },
+      ],
+    });
+    const c = makeContext();
+    await antiCheatChipDump(c);
+
+    expect(db.flags).toHaveLength(4);
+    const clampedFlag = db.flags.find(
+      (f) => (f as { player_id: string }).player_id === 'giver-clamped',
+    ) as { severity: string; reason: string };
+    expect(clampedFlag.severity).toBe('critical');
+    expect(JSON.parse(clampedFlag.reason).giver_win_rate_excluding_pair).toBe(1);
+
+    const exactFlag = db.flags.find(
+      (f) => (f as { player_id: string }).player_id === 'giver-exact',
+    ) as { severity: string; reason: string };
+    expect(exactFlag.severity).toBe('high');
+    expect(JSON.parse(exactFlag.reason).giver_win_rate_excluding_pair).toBe(0.4);
   });
 });
