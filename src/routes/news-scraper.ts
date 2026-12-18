@@ -569,6 +569,11 @@ function extractArticleImage(html: string | null | undefined, baseUrl = ''): str
   return null;
 }
 
+/** The picture the story's own page declares, or null. */
+export async function articlePicture(articleUrl: string | null | undefined): Promise<string | null> {
+  return articleUrl ? extractArticleImage(await fetchArticlePage(articleUrl), articleUrl) : null;
+}
+
 function extractRssImage(item: Record<string, unknown>): string | null {
   const enclosure = item.enclosure as { url?: string; $?: { url?: string } } | undefined;
   if (enclosure?.url) return enclosure.url;
@@ -1316,22 +1321,15 @@ interface SourceStats {
 }
 
 /**
- * Sources whose pictures are copied to our storage when the story is pulled
- * in. CardPlayer serves multi-megabyte originals from behind Cloudflare, and
- * fetching them on every page view through /api/proxy is what made its
- * pictures fail. The nightly image sweep copies every other source's
- * pictures later; these get it before the story is ever shown.
- */
-export const MIRROR_IMAGE_SOURCES = new Set(['CardPlayer']);
-
-/**
- * Points `article.image` at our own copy of the publisher picture. Returns
- * true when the story now carries our copy. A stock placeholder is left
- * alone; a picture that cannot be copied stays as it is (the page's proxy
- * may still load it, and the nightly sweep decides whether it is broken).
+ * Points `article.image` at our own copy of the picture before the story is
+ * saved, so no published story ever depends on somebody else's server. Every
+ * source and every stock placeholder is copied. It used to be CardPlayer only,
+ * and a story from any other source, or with a stock picture, stayed on an
+ * outside address. Returns false, leaving the address as it is, when the copy
+ * fails; the nightly image sweep tries again.
  */
 export async function mirrorArticleImage(article: Article): Promise<boolean> {
-  if (!article.image || /(^|\.)pexels\.com\//i.test(article.image.replace(/^https?:\/\//, ''))) return false;
+  if (!article.image) return false;
   if (isMirroredNewsImage(article.image)) return true;
   const copy = await mirrorNewsImage(article.image, { referer: `${article.source.baseUrl}/` }).catch(() => null);
   if (!copy) return false;
@@ -1370,11 +1368,9 @@ export async function newsScraper(c: Context) {
           const sourceStats: SourceStats = { found: articles.length, saved: 0 };
 
           for (const article of articles) {
-            if (MIRROR_IMAGE_SOURCES.has(source.name)) {
-              const mirrored = await mirrorArticleImage(article);
-              if (mirrored) sourceStats.mirrored = (sourceStats.mirrored ?? 0) + 1;
-              else sourceStats.mirrorFailed = (sourceStats.mirrorFailed ?? 0) + 1;
-            }
+            const mirrored = await mirrorArticleImage(article);
+            if (mirrored) sourceStats.mirrored = (sourceStats.mirrored ?? 0) + 1;
+            else sourceStats.mirrorFailed = (sourceStats.mirrorFailed ?? 0) + 1;
             const saved = await saveArticle(article, newsPosterId);
             if (saved) sourceStats.saved++;
           }
@@ -1389,6 +1385,7 @@ export async function newsScraper(c: Context) {
               const videoArticles = await scrapePokerNewsVideos(videoHtml, source);
               sourceStats.found += videoArticles.length;
               for (const video of videoArticles) {
+                await mirrorArticleImage(video);
                 const saved = await saveArticle(video, newsPosterId);
                 if (saved) sourceStats.saved++;
               }
