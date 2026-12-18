@@ -45,6 +45,7 @@ import type { Context } from 'hono';
 import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
 import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
+import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
 
 const CONFIG = {
@@ -1337,12 +1338,16 @@ export async function mirrorArticleImage(article: Article): Promise<boolean> {
   return true;
 }
 
+/** The dispatcher allows this job 120 s and scraping takes about 11. */
+const BACKLOG_TURN_MS = 60_000;
+
 export async function newsScraper(c: Context) {
   const results: {
     sources: Record<string, SourceStats>;
     totalSaved: number;
     archived: number;
     pokerOrgHeal: { checked: number; healed: number };
+    imageBacklog?: { checked: number; left: number; errors: string[] };
     errors: string[];
   } = {
     sources: {},
@@ -1416,6 +1421,12 @@ export async function newsScraper(c: Context) {
 
     results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
+    // Stories are saved by now, so a failure here costs nothing but time.
+    results.imageBacklog = await copyNewsBacklog(BACKLOG_TURN_MS).catch((error: unknown) => ({
+      checked: 0,
+      left: -1,
+      errors: [error instanceof Error ? error.message : String(error)],
+    }));
 
     return c.json({
       success: true,

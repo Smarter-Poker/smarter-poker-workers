@@ -54,7 +54,13 @@ vi.mock('../lib/supabase.js', () => ({
   }),
 }));
 
-import { collectOwnUrls, MAGAZINE_PLATE_URL, probeImage, replaceStrings, runImageHealthSweep } from './image-health-sweep.js';
+const reader = vi.hoisted(() => ({ healthy: true, reported: 0 }));
+vi.mock('../lib/newsReaderCheck.js', () => ({
+  checkNewsPicturesAsReader: async () => ({ pages: [], checked: 30, refused: 0, failed: reader.healthy ? 0 : 9, examples: [], healthy: reader.healthy }),
+  reportReaderCheck: async () => { reader.reported += 1; },
+}));
+
+import { copyNewsBacklog, collectOwnUrls, MAGAZINE_PLATE_URL, probeImage, replaceStrings, runImageHealthSweep } from './image-health-sweep.js';
 import { isMirroredNewsImage } from '../lib/newsImageMirror.js';
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...new Array(200).fill(7)]);
@@ -138,6 +144,24 @@ describe('nightly image and link sweep', () => {
     expect(isMirroredNewsImage(newsImageWrite('old')?.patch.image_url as string)).toBe(true);
     expect(newsImageWrite('hidden')).toBeUndefined();
     expect(report.news.backlogLeft).toBe(1); // only the one its publisher refuses
+  });
+
+  it('lets the scraper take a short turn at the same backlog', async () => {
+    const turn = await copyNewsBacklog(60_000);
+    expect(isMirroredNewsImage(newsImageWrite('old')?.patch.image_url as string)).toBe(true);
+    expect(turn.errors).toEqual([]);
+    db.writes.length = 0;
+    expect((await copyNewsBacklog(-1)).checked).toBe(0); // out of time: touches nothing
+    expect(db.writes).toEqual([]);
+  });
+
+  it('ends with a check of the live page, and reports a bad one as an error', async () => {
+    reader.reported = 0;
+    expect((await runImageHealthSweep()).errors).toEqual([]);
+    reader.healthy = false;
+    expect((await runImageHealthSweep()).errors).toEqual(['reader check: 9/30 pictures did not load']);
+    reader.healthy = true;
+    expect(reader.reported).toBe(2);
   });
 
   it('leaves no published story on a stock address, and prefers the real picture', async () => {
