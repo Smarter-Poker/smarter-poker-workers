@@ -37,7 +37,10 @@ vi.mock('../lib/supabase.js', () => ({
         limit: () => q,
         in: (k: string, v: unknown[]) => (filters.push([k, v]), q),
         eq: (k: string, v: unknown) => (filters.push([k, v]), q),
-        not: (_k: string, _op: string, pattern: string) => (excluded.push(pattern.replaceAll('%', '')), q),
+or: (filter: string) => {
+          for (const m of filter.matchAll(/image_url\.not\.like\.\*([^*]+)\*/g)) excluded.push(m[1]!);
+          return q;
+        },
         update: (p: Record<string, unknown>) => ((patch = p), q),
         then: (resolve: (v: unknown) => unknown) => {
           if (patch) {
@@ -95,6 +98,8 @@ beforeEach(() => {
       { id: 'dead', title: 'Dead story', image_url: PEXELS, source_url: 'https://pub.example/removed', is_archived: false, is_published: true },
       { id: 'old', title: 'Archived story', image_url: OLD_IMG, source_url: 'https://pub.example/story-old', is_archived: true, is_published: true },
       { id: 'real', title: 'Stock over a real picture', image_url: PEXELS, source_url: STOCK_BEHIND_REAL, is_archived: true, is_published: true },
+      { id: 'none', title: 'New casino bill', image_url: null, source_url: 'https://pub.example/story-none', is_archived: true, is_published: true },
+      { id: 'moved', title: 'Picture replaced', image_url: GONE_IMG, source_url: STOCK_BEHIND_REAL, is_archived: true, is_published: true },
       { id: 'hidden', title: 'Unpublished', image_url: OLD_IMG, source_url: 'https://pub.example/story-hidden', is_archived: true, is_published: false },
     ],
     magazine_issues: [
@@ -111,6 +116,7 @@ beforeEach(() => {
     if (init?.method === 'HEAD') return respond(null, db.liveObjects.has(url) ? 200 : 404);
     if (url === CP_IMG) return respond(JPEG, 200, { 'content-type': 'image/jpeg' });
     if (url === BLOCKED_IMG) return respond('<html>challenge</html>', 403, { 'content-type': 'text/html' });
+    if (url.includes('/photos/3279691/')) return respond('', 404); // Pexels deleted it
     if (url === OLD_IMG || url.startsWith('https://images.pexels.com/')) return respond(JPEG, 200, { 'content-type': 'image/jpeg' });
     if (url === STOCK_BEHIND_REAL) return respond(`<meta property="og:image" content="${CP_IMG}">`, 200, { 'content-type': 'text/html' });
     if (url === GONE_IMG || url.endsWith('/removed')) return respond('', 404);
@@ -144,6 +150,13 @@ describe('nightly image and link sweep', () => {
     expect(isMirroredNewsImage(newsImageWrite('old')?.patch.image_url as string)).toBe(true);
     expect(newsImageWrite('hidden')).toBeUndefined();
     expect(report.news.backlogLeft).toBe(1); // only the one its publisher refuses
+  });
+
+  it('finds the real picture for a story whose old one is gone, and survives a deleted stock photo', async () => {
+    await runImageHealthSweep();
+    expect(newsImageWrite('moved')?.patch.image_url).toContain('/news-mirror/www.cardplayer.com/');
+    // "casino" and "bill" both suggest the deleted photo, so another is used.
+    expect(newsImageWrite('none')?.patch.image_url).toContain('/news-mirror/images.pexels.com/');
   });
 
   it('lets the scraper take a short turn at the same backlog', async () => {

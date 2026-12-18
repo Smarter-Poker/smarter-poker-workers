@@ -178,6 +178,7 @@ describe('reliability controller twin-event resolution law', () => {
 
     const declaredFiringProducers: Record<string, string> = {
       'lib/deploymentMonitorHealth.ts': 'resolves via payload.resolves on healthy Vercel read',
+      'lib/newsReaderCheck.ts': 'resolves via resolveOpenOperationalAlerts when news pictures load again',
       'lib/scraperAlerts.ts': 'resolves via resolveOpenOperationalAlerts on clean evaluateAndAlert run',
       'routes/deploy-error-poll.ts': 'resolves via resolveOpenOperationalAlerts when main returns to READY',
       'routes/scraper-watchdog.ts': 'resolves tracked firing keys with payload.resolves on recovery',
