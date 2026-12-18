@@ -24,7 +24,8 @@ import { isPrivateAddress } from './publicUrl.js';
 
 export const NEWS_MIRROR_BUCKET = 'images';
 export const NEWS_MIRROR_PREFIX = 'news-mirror';
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+/** The bucket's own limit. Publishers do post 12 MB originals; the page serves a small version. */
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 10_000;
 const MAX_REDIRECTS = 3;
 const BROWSER_UA =

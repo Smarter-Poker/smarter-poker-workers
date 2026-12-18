@@ -35,6 +35,10 @@
  *       excluded from the draft. A published issue's stories stay as
  *       printed; only its broken pictures are swapped.
  *
+ *   Last, it loads the pictures on the live archive pages as a reader would
+ *   (src/lib/newsReaderCheck.ts) and files a Production Alert if our own site
+ *   is refusing them.
+ *
  * Bounded: at most SWEEP_BUDGET_MS of work, a few fetches in flight at once,
  * and caps on each list, so it always finishes inside the dispatcher's
  * timeout. Safe to run twice: every write is the same write again.
@@ -53,11 +57,14 @@ import {
   ownObjectExists,
   probeLink,
 } from '../lib/newsImageMirror.js';
-import { articlePicture, getContextualFallbackImage, NEWS_POSTER_UUID } from './news-scraper.js';
+import { checkNewsPicturesAsReader, reportReaderCheck, type ReaderCheck } from '../lib/newsReaderCheck.js';
+import { articlePicture, getContextualFallbackImage, NEWS_POSTER_UUID, POKER_IMAGE_ROTATION } from './news-scraper.js';
 
 /** The magazine's own plate (World Hub src/lib/magazine/imageVault.mjs). */
 export const MAGAZINE_PLATE_URL = '/api/news/email-image?fallback=1&w=960&h=540';
 const SWEEP_BUDGET_MS = 240_000;
+/** Kept back from the backlog so the reader check always gets its turn. */
+const READER_CHECK_MS = 60_000;
 const CONCURRENCY = 4;
 const MAX_NEWS_ROWS = 300;
 const MAX_BACKLOG_ROWS = 1000;
@@ -68,6 +75,7 @@ const MAX_MANIFEST_URLS = 200;
 export interface SweepReport {
   news: { checked: number; mirrored: number; placeholders: number; inconclusive: number; deadLinks: number; feedPostsUpdated: number; backlogChecked: number; backlogLeft: number };
   magazine: { vaultChecked: number; vaultPlates: number; vaultDeadLinks: number; manifestImagesChecked: number; manifestImagesReplaced: number };
+  reader: ReaderCheck | null;
   stoppedEarly: boolean;
   errors: string[];
 }
@@ -146,41 +154,48 @@ async function sweepNews(report: SweepReport, deadline: number): Promise<boolean
   });
 }
 
-/** Our own copy of a stock picture, or null when even that cannot be copied. */
+/**
+ * Our own copy of a stock picture. Tries the one that suits the title, then
+ * every other: Pexels deleted one of ours, and each story that drew it was
+ * left with a broken picture.
+ */
 async function copiedPlaceholder(title: string | null): Promise<string | null> {
-  return mirrorNewsImage(getContextualFallbackImage(title ?? '')).catch(() => null);
+  for (const stock of new Set([getContextualFallbackImage(title ?? ''), ...POKER_IMAGE_ROTATION])) {
+    const copy = await mirrorNewsImage(stock).catch(() => null);
+    if (copy) return copy;
+  }
+  return null;
+}
+
+/** A copy of the picture the story's own page declares now, or null. */
+async function copiedFromArticle(row: NewsRow): Promise<string | null> {
+  const real = await articlePicture(row.source_url).catch(() => null);
+  if (!real || real === row.image_url || isStockPicture(real)) return null;
+  return mirrorNewsImage(real, refererOf(row)).catch(() => null);
 }
 
 /** Moves one story's picture onto our storage, or replaces it if it is broken. */
-async function repairNewsPicture(row: NewsRow, report: SweepReport): Promise<void> {
+async function repairNewsPicture(row: NewsRow, report: Pick<SweepReport, 'news' | 'errors'>): Promise<void> {
   const supabase = getSupabase();
+  const stock = Boolean(row.image_url && isStockPicture(row.image_url));
   let next: string | null = null;
-  let placeholder = false;
 
   if (isMirroredNewsImage(row.image_url)) {
     if (await ownObjectExists(row.image_url!)) return;
-    placeholder = true;
-  } else if (row.image_url && isStockPicture(row.image_url)) {
-    // The story was saved without its own picture. Look once more for the
-    // real one before settling for the stock picture.
-    const real = await articlePicture(row.source_url).catch(() => null);
-    if (real && !isStockPicture(real)) next = await mirrorNewsImage(real, refererOf(row)).catch(() => null);
-    if (!next) next = await mirrorNewsImage(row.image_url).catch(() => null);
-    if (next) report.news.mirrored += 1;
-    else placeholder = true;
-  } else {
+  } else if (!stock) {
     next = await mirrorNewsImage(row.image_url, refererOf(row)).catch(() => null);
-    if (next) {
-      report.news.mirrored += 1;
-    } else if ((await probeImage(row.image_url)) === 'dead') {
-      placeholder = true;
-    } else {
+    if (!next && (await probeImage(row.image_url)) !== 'dead') {
       report.news.inconclusive += 1;
       return;
     }
   }
 
-  if (placeholder) {
+  // Broken, missing or only ever a stock picture: ask the story's own page
+  // before settling for a placeholder.
+  next ??= await copiedFromArticle(row);
+  if (next) {
+    report.news.mirrored += 1;
+  } else {
     next = await copiedPlaceholder(row.title);
     if (!next) {
       report.news.inconclusive += 1;
@@ -208,13 +223,12 @@ async function repairNewsPicture(row: NewsRow, report: SweepReport): Promise<voi
 }
 
 /** Published stories of any age whose picture is still somebody else's. */
-async function sweepNewsBacklog(report: SweepReport, deadline: number): Promise<boolean> {
+async function sweepNewsBacklog(report: Pick<SweepReport, 'news' | 'errors'>, deadline: number): Promise<boolean> {
   const { data, error, count } = await getSupabase()
     .from('poker_news')
     .select('id, title, image_url, source_url, source_name', { count: 'exact' })
     .eq('is_published', true)
-    .not('image_url', 'like', `%/${NEWS_MIRROR_PREFIX}/%`)
-    .not('image_url', 'like', '%ytimg.com/%')
+    .or(`image_url.is.null,and(image_url.not.like.*/${NEWS_MIRROR_PREFIX}/*,image_url.not.like.*ytimg.com/*)`)
     .order('published_at', { ascending: false })
     .limit(MAX_BACKLOG_ROWS);
   if (error) {
@@ -365,10 +379,13 @@ export function replaceStrings(value: unknown, targets: Set<string>, replacement
   return value;
 }
 
+const emptyNewsReport = (): SweepReport['news'] => ({ checked: 0, mirrored: 0, placeholders: 0, inconclusive: 0, deadLinks: 0, feedPostsUpdated: 0, backlogChecked: 0, backlogLeft: 0 });
+
 export async function runImageHealthSweep(budgetMs = SWEEP_BUDGET_MS): Promise<SweepReport> {
   const report: SweepReport = {
-    news: { checked: 0, mirrored: 0, placeholders: 0, inconclusive: 0, deadLinks: 0, feedPostsUpdated: 0, backlogChecked: 0, backlogLeft: 0 },
+    news: emptyNewsReport(),
     magazine: { vaultChecked: 0, vaultPlates: 0, vaultDeadLinks: 0, manifestImagesChecked: 0, manifestImagesReplaced: 0 },
+    reader: null,
     stoppedEarly: false,
     errors: [],
   };
@@ -376,9 +393,23 @@ export async function runImageHealthSweep(budgetMs = SWEEP_BUDGET_MS): Promise<S
   // Magazine first: it is small and a published issue is what readers keep.
   const magazineStopped = await sweepMagazine(report, deadline);
   const newsStopped = await sweepNews(report, deadline);
-  const backlogStopped = await sweepNewsBacklog(report, deadline);
+  const backlogStopped = await sweepNewsBacklog(report, deadline - READER_CHECK_MS);
   report.stoppedEarly = magazineStopped || newsStopped || backlogStopped;
+  try {
+    report.reader = await checkNewsPicturesAsReader();
+    await reportReaderCheck(report.reader);
+    if (!report.reader.healthy) report.errors.push(`reader check: ${report.reader.failed}/${report.reader.checked} pictures did not load`);
+  } catch (err) {
+    report.errors.push(`reader check: ${err instanceof Error ? err.message : String(err)}`);
+  }
   return report;
+}
+
+/** One short turn at the backlog, taken by the two-hourly scraper. */
+export async function copyNewsBacklog(budgetMs: number): Promise<{ checked: number; left: number; errors: string[] }> {
+  const part = { news: emptyNewsReport(), errors: [] as string[] };
+  await sweepNewsBacklog(part, Date.now() + budgetMs);
+  return { checked: part.news.backlogChecked, left: part.news.backlogLeft, errors: part.errors };
 }
 
 export async function imageHealthSweep(c: Context) {

@@ -45,6 +45,7 @@ import type { Context } from 'hono';
 import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
 import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
+import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
 
 const CONFIG = {
@@ -169,21 +170,20 @@ const KEYWORD_IMAGES: Record<string, string> = {
   ggpoker: 'https://images.pexels.com/photos/4254890/pexels-photo-4254890.jpeg?auto=compress&cs=tinysrgb&w=600',
   pokerstars: 'https://images.pexels.com/photos/4254890/pexels-photo-4254890.jpeg?auto=compress&cs=tinysrgb&w=600',
   casino: 'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
-  bill: 'https://images.pexels.com/photos/4386331/pexels-photo-4386331.jpeg?auto=compress&cs=tinysrgb&w=600',
-  law: 'https://images.pexels.com/photos/4386331/pexels-photo-4386331.jpeg?auto=compress&cs=tinysrgb&w=600',
-  legal: 'https://images.pexels.com/photos/4386331/pexels-photo-4386331.jpeg?auto=compress&cs=tinysrgb&w=600',
-  tax: 'https://images.pexels.com/photos/4386331/pexels-photo-4386331.jpeg?auto=compress&cs=tinysrgb&w=600',
+  bill: 'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
+  law: 'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
+  legal: 'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
+  tax: 'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
   player: 'https://images.pexels.com/photos/1871508/pexels-photo-1871508.jpeg?auto=compress&cs=tinysrgb&w=600',
   pro: 'https://images.pexels.com/photos/1871508/pexels-photo-1871508.jpeg?auto=compress&cs=tinysrgb&w=600',
 };
 
-const POKER_IMAGE_ROTATION = [
+export const POKER_IMAGE_ROTATION = [
   'https://images.pexels.com/photos/1871508/pexels-photo-1871508.jpeg?auto=compress&cs=tinysrgb&w=600',
   'https://images.pexels.com/photos/3279691/pexels-photo-3279691.jpeg?auto=compress&cs=tinysrgb&w=600',
   'https://images.pexels.com/photos/6664248/pexels-photo-6664248.jpeg?auto=compress&cs=tinysrgb&w=600',
   'https://images.pexels.com/photos/4254890/pexels-photo-4254890.jpeg?auto=compress&cs=tinysrgb&w=600',
   'https://images.pexels.com/photos/4386366/pexels-photo-4386366.jpeg?auto=compress&cs=tinysrgb&w=600',
-  'https://images.pexels.com/photos/4386331/pexels-photo-4386331.jpeg?auto=compress&cs=tinysrgb&w=600',
 ];
 let rotationIndex = 0;
 
@@ -1337,12 +1337,16 @@ export async function mirrorArticleImage(article: Article): Promise<boolean> {
   return true;
 }
 
+/** The dispatcher allows this job 120 s and scraping takes about 11. */
+const BACKLOG_TURN_MS = 60_000;
+
 export async function newsScraper(c: Context) {
   const results: {
     sources: Record<string, SourceStats>;
     totalSaved: number;
     archived: number;
     pokerOrgHeal: { checked: number; healed: number };
+    imageBacklog?: { checked: number; left: number; errors: string[] };
     errors: string[];
   } = {
     sources: {},
@@ -1416,6 +1420,12 @@ export async function newsScraper(c: Context) {
 
     results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
+    // Stories are saved by now, so a failure here costs nothing but time.
+    results.imageBacklog = await copyNewsBacklog(BACKLOG_TURN_MS).catch((error: unknown) => ({
+      checked: 0,
+      left: -1,
+      errors: [error instanceof Error ? error.message : String(error)],
+    }));
 
     return c.json({
       success: true,
