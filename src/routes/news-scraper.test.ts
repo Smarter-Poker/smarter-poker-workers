@@ -49,7 +49,6 @@ vi.mock('../lib/newsImageMirror.js', () => ({
 import {
   extractArticleTitle,
   mirrorArticleImage,
-  MIRROR_IMAGE_SOURCES,
   healPokerOrgHeadlines,
   legacySlugTitle,
   scrapePokerOrg,
@@ -248,7 +247,7 @@ describe('Poker.org headline source contract', () => {
   });
 });
 
-describe('CardPlayer pictures are kept on our storage', () => {
+describe('every saved picture is our own copy', () => {
   const cardPlayer = {
     box: 3,
     name: 'CardPlayer',
@@ -260,18 +259,18 @@ describe('CardPlayer pictures are kept on our storage', () => {
   };
 
   it('copies CardPlayer pictures when the story is pulled in', async () => {
-    expect(MIRROR_IMAGE_SOURCES.has('CardPlayer')).toBe(true);
     const article = { url: 'https://www.cardplayer.com/poker-news/1-a', title: 'A headline long enough', image: 'https://www.cardplayer.com/wp-content/uploads/2026/12/Walsworth.jpeg', source: cardPlayer };
     expect(await mirrorArticleImage(article)).toBe(true);
     expect(article.image).toContain('/storage/v1/object/public/images/news-mirror/');
   });
 
-  it('keeps the original when the copy fails and never copies a stock placeholder', async () => {
+  it('keeps the original when the copy fails, and copies a stock placeholder like any other', async () => {
     const refused = { url: 'u', title: 't', image: 'https://www.cardplayer.com/wp-content/uploads/refused.jpg', source: cardPlayer };
     expect(await mirrorArticleImage(refused)).toBe(false);
     expect(refused.image).toBe('https://www.cardplayer.com/wp-content/uploads/refused.jpg');
     const stock = { url: 'u', title: 't', image: 'https://images.pexels.com/photos/1/p.jpeg?w=600', source: cardPlayer };
-    expect(await mirrorArticleImage(stock)).toBe(false);
+    expect(await mirrorArticleImage(stock)).toBe(true);
+    expect(stock.image).toContain('/images/news-mirror/');
   });
 
   it('reads the article og:image for CardPlayer before any fallback', () => {
@@ -279,6 +278,9 @@ describe('CardPlayer pictures are kept on our storage', () => {
     const body = src.slice(src.indexOf('async function scrapeRSS('), src.indexOf('async function scrapeMSPT('));
     expect(body).toMatch(/if \(!image && item\.link\) \{\s*const articleHtml = await fetchArticlePage\(item\.link\);/);
     expect(body.indexOf('fetchArticlePage(item.link)')).toBeLessThan(body.indexOf('extractCardPlayerImage(item.link)'));
-    expect(src).toMatch(/if \(MIRROR_IMAGE_SOURCES\.has\(source\.name\)\) \{\s*const mirrored = await mirrorArticleImage\(article\);[\s\S]{0,300}await saveArticle\(article/);
+// No source list: every story, video stories included, is copied before it is saved.
+    expect(src).not.toMatch(/MIRROR_IMAGE_SOURCES/);
+    expect(src).toMatch(/for \(const article of articles\) \{\s*const mirrored = await mirrorArticleImage\(article\);[\s\S]{0,300}await saveArticle\(article/);
+    expect(src).toMatch(/await mirrorArticleImage\(video\);\s*const saved = await saveArticle\(video/);
   });
 });

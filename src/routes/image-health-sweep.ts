@@ -16,6 +16,16 @@
  *       it;
  *     - a story whose link is gone (404/410) stops showing.
  *
+ *   Archived stories are still published: the news page shows them when a
+ *   reader scrolls, searches or picks a source. Whatever time is left after
+ *   the live feed and the magazine goes to copying their pictures too, newest
+ *   first, until none depends on a publisher (reported as `backlogLeft`).
+ *   Until 2026-12-18 this job read only unarchived rows, so about 3,100
+ *   pictures were never copied.
+ *
+ *   A placeholder is copied to our storage like any other picture, so it can
+ *   never be refused by a host list on the page that shows it.
+ *
  *   Magazine (vault items of the open issue and the latest published one,
  *   and the published issue's pages):
  *     - a vaulted picture of ours that no longer answers is swapped for the
@@ -39,21 +49,24 @@ import {
   isOwnStorageUrl,
   isPublicHttpsUrl,
   mirrorNewsImage,
+  NEWS_MIRROR_PREFIX,
   ownObjectExists,
   probeLink,
 } from '../lib/newsImageMirror.js';
-import { getContextualFallbackImage, NEWS_POSTER_UUID } from './news-scraper.js';
+import { articlePicture, getContextualFallbackImage, NEWS_POSTER_UUID } from './news-scraper.js';
 
 /** The magazine's own plate (World Hub src/lib/magazine/imageVault.mjs). */
 export const MAGAZINE_PLATE_URL = '/api/news/email-image?fallback=1&w=960&h=540';
 const SWEEP_BUDGET_MS = 240_000;
 const CONCURRENCY = 4;
 const MAX_NEWS_ROWS = 300;
+const MAX_BACKLOG_ROWS = 1000;
+const BACKLOG_CONCURRENCY = 8;
 const MAX_VAULT_ROWS = 600;
 const MAX_MANIFEST_URLS = 200;
 
 export interface SweepReport {
-  news: { checked: number; mirrored: number; placeholders: number; inconclusive: number; deadLinks: number; feedPostsUpdated: number };
+  news: { checked: number; mirrored: number; placeholders: number; inconclusive: number; deadLinks: number; feedPostsUpdated: number; backlogChecked: number; backlogLeft: number };
   magazine: { vaultChecked: number; vaultPlates: number; vaultDeadLinks: number; manifestImagesChecked: number; manifestImagesReplaced: number };
   stoppedEarly: boolean;
   errors: string[];
@@ -87,10 +100,11 @@ async function inBatches<T>(
   items: T[],
   deadline: number,
   work: (item: T) => Promise<void>,
+  concurrency = CONCURRENCY,
 ): Promise<boolean> {
-  for (let i = 0; i < items.length; i += CONCURRENCY) {
+  for (let i = 0; i < items.length; i += concurrency) {
     if (Date.now() > deadline) return true;
-    await Promise.all(items.slice(i, i + CONCURRENCY).map((item) => work(item).catch(() => undefined)));
+    await Promise.all(items.slice(i, i + concurrency).map((item) => work(item).catch(() => undefined)));
   }
   return false;
 }
@@ -128,45 +142,105 @@ async function sweepNews(report: SweepReport, deadline: number): Promise<boolean
       return;
     }
 
-    let next: string | null = null;
-    if (isMirroredNewsImage(row.image_url)) {
-      if (!(await ownObjectExists(row.image_url!))) next = getContextualFallbackImage(row.title ?? '');
-    } else if (row.image_url && /(^|\.)pexels\.com$/i.test(safeHost(row.image_url))) {
-      return; // already a placeholder
-    } else {
-      const referer = row.source_url ? `${new URL(row.source_url).origin}/` : undefined;
-      const copy = await mirrorNewsImage(row.image_url, referer ? { referer } : {}).catch(() => null);
-      if (copy && copy !== row.image_url) {
-        next = copy;
-        report.news.mirrored += 1;
-      } else if (!copy) {
-        const verdict = await probeImage(row.image_url);
-        if (verdict === 'dead') {
-          next = getContextualFallbackImage(row.title ?? '');
-        } else {
-          report.news.inconclusive += 1;
-        }
-      }
-    }
-    if (!next || next === row.image_url) return;
-    if (!isMirroredNewsImage(next)) report.news.placeholders += 1;
+    await repairNewsPicture(row, report);
+  });
+}
 
-    const { error: writeError } = await supabase.from('poker_news').update({ image_url: next }).eq('id', row.id);
-    if (writeError) {
-      report.errors.push(`news image write: ${writeError.message}`);
+/** Our own copy of a stock picture, or null when even that cannot be copied. */
+async function copiedPlaceholder(title: string | null): Promise<string | null> {
+  return mirrorNewsImage(getContextualFallbackImage(title ?? '')).catch(() => null);
+}
+
+/** Moves one story's picture onto our storage, or replaces it if it is broken. */
+async function repairNewsPicture(row: NewsRow, report: SweepReport): Promise<void> {
+  const supabase = getSupabase();
+  let next: string | null = null;
+  let placeholder = false;
+
+  if (isMirroredNewsImage(row.image_url)) {
+    if (await ownObjectExists(row.image_url!)) return;
+    placeholder = true;
+  } else if (row.image_url && isStockPicture(row.image_url)) {
+    // The story was saved without its own picture. Look once more for the
+    // real one before settling for the stock picture.
+    const real = await articlePicture(row.source_url).catch(() => null);
+    if (real && !isStockPicture(real)) next = await mirrorNewsImage(real, refererOf(row)).catch(() => null);
+    if (!next) next = await mirrorNewsImage(row.image_url).catch(() => null);
+    if (next) report.news.mirrored += 1;
+    else placeholder = true;
+  } else {
+    next = await mirrorNewsImage(row.image_url, refererOf(row)).catch(() => null);
+    if (next) {
+      report.news.mirrored += 1;
+    } else if ((await probeImage(row.image_url)) === 'dead') {
+      placeholder = true;
+    } else {
+      report.news.inconclusive += 1;
       return;
     }
-    if (row.source_url) {
-      const { data: posts, error: postError } = await supabase
-        .from('social_posts')
-        .update({ media_urls: [next] })
-        .eq('author_id', NEWS_POSTER_UUID)
-        .eq('metadata->>article_url', row.source_url)
-        .select('id');
-      if (postError) report.errors.push(`feed post write: ${postError.message}`);
-      else report.news.feedPostsUpdated += Array.isArray(posts) ? posts.length : 0;
+  }
+
+  if (placeholder) {
+    next = await copiedPlaceholder(row.title);
+    if (!next) {
+      report.news.inconclusive += 1;
+      return;
     }
-  });
+    report.news.placeholders += 1;
+  }
+  if (!next || next === row.image_url) return;
+
+  const { error: writeError } = await supabase.from('poker_news').update({ image_url: next }).eq('id', row.id);
+  if (writeError) {
+    report.errors.push(`news image write: ${writeError.message}`);
+    return;
+  }
+  if (row.source_url) {
+    const { data: posts, error: postError } = await supabase
+      .from('social_posts')
+      .update({ media_urls: [next] })
+      .eq('author_id', NEWS_POSTER_UUID)
+      .eq('metadata->>article_url', row.source_url)
+      .select('id');
+    if (postError) report.errors.push(`feed post write: ${postError.message}`);
+    else report.news.feedPostsUpdated += Array.isArray(posts) ? posts.length : 0;
+  }
+}
+
+/** Published stories of any age whose picture is still somebody else's. */
+async function sweepNewsBacklog(report: SweepReport, deadline: number): Promise<boolean> {
+  const { data, error, count } = await getSupabase()
+    .from('poker_news')
+    .select('id, title, image_url, source_url, source_name', { count: 'exact' })
+    .eq('is_published', true)
+    .not('image_url', 'like', `%/${NEWS_MIRROR_PREFIX}/%`)
+    .not('image_url', 'like', '%ytimg.com/%')
+    .order('published_at', { ascending: false })
+    .limit(MAX_BACKLOG_ROWS);
+  if (error) {
+    report.errors.push(`news backlog read: ${error.message}`);
+    return false;
+  }
+  const rows = (data ?? []) as NewsRow[];
+  const before = report.news.mirrored + report.news.placeholders;
+  const stopped = await inBatches(rows, deadline, async (row) => {
+    report.news.backlogChecked += 1;
+    await repairNewsPicture(row, report);
+  }, BACKLOG_CONCURRENCY);
+  report.news.backlogLeft = Math.max(0, (count ?? rows.length) - (report.news.mirrored + report.news.placeholders - before));
+  return stopped;
+}
+
+function refererOf(row: NewsRow): { referer?: string } {
+  try {
+    return row.source_url ? { referer: `${new URL(row.source_url).origin}/` } : {};
+  } catch {
+    return {};
+  }
+}
+
+function isStockPicture(url: string): boolean {
+  return /(^|\.)pexels\.com$/i.test(safeHost(url));
 }
 
 function safeHost(url: string): string {
@@ -293,7 +367,7 @@ export function replaceStrings(value: unknown, targets: Set<string>, replacement
 
 export async function runImageHealthSweep(budgetMs = SWEEP_BUDGET_MS): Promise<SweepReport> {
   const report: SweepReport = {
-    news: { checked: 0, mirrored: 0, placeholders: 0, inconclusive: 0, deadLinks: 0, feedPostsUpdated: 0 },
+    news: { checked: 0, mirrored: 0, placeholders: 0, inconclusive: 0, deadLinks: 0, feedPostsUpdated: 0, backlogChecked: 0, backlogLeft: 0 },
     magazine: { vaultChecked: 0, vaultPlates: 0, vaultDeadLinks: 0, manifestImagesChecked: 0, manifestImagesReplaced: 0 },
     stoppedEarly: false,
     errors: [],
@@ -302,7 +376,8 @@ export async function runImageHealthSweep(budgetMs = SWEEP_BUDGET_MS): Promise<S
   // Magazine first: it is small and a published issue is what readers keep.
   const magazineStopped = await sweepMagazine(report, deadline);
   const newsStopped = await sweepNews(report, deadline);
-  report.stoppedEarly = magazineStopped || newsStopped;
+  const backlogStopped = await sweepNewsBacklog(report, deadline);
+  report.stoppedEarly = magazineStopped || newsStopped || backlogStopped;
   return report;
 }
 

@@ -25,9 +25,11 @@ vi.mock('../lib/supabase.js', () => ({
     from: (table: string) => {
       let patch: Record<string, unknown> | null = null;
       const filters: Array<[string, unknown]> = [];
+      const excluded: string[] = [];
       const rows = () =>
         (db.tables[table] ?? []).filter((r) =>
-          filters.every(([k, v]) => (Array.isArray(v) ? v.includes(r[k]) : r[k] === v)),
+          filters.every(([k, v]) => (Array.isArray(v) ? v.includes(r[k]) : r[k] === v))
+            && excluded.every((part) => !String(r.image_url).includes(part)),
         );
       const q: Record<string, unknown> = {
         select: () => q,
@@ -35,13 +37,16 @@ vi.mock('../lib/supabase.js', () => ({
         limit: () => q,
         in: (k: string, v: unknown[]) => (filters.push([k, v]), q),
         eq: (k: string, v: unknown) => (filters.push([k, v]), q),
+        not: (_k: string, _op: string, pattern: string) => (excluded.push(pattern.replaceAll('%', '')), q),
         update: (p: Record<string, unknown>) => ((patch = p), q),
         then: (resolve: (v: unknown) => unknown) => {
           if (patch) {
             db.writes.push({ table, patch, filters: [...filters] });
+            for (const r of rows()) Object.assign(r, patch);
             return Promise.resolve({ data: [{ id: 'row' }], error: null }).then(resolve);
           }
-          return Promise.resolve({ data: rows(), error: null }).then(resolve);
+          const found = rows().map((r) => ({ ...r }));
+          return Promise.resolve({ data: found, count: found.length, error: null }).then(resolve);
         },
       };
       return q;
@@ -58,6 +63,8 @@ const BLOCKED_IMG = 'https://www.cardplayer.com/wp-content/uploads/2026/12/block
 const GONE_IMG = 'https://pub.example/gone.jpg';
 const HTML_IMG = 'https://pub.example/page.jpg';
 const PEXELS = 'https://images.pexels.com/photos/1/p.jpeg?w=600';
+const OLD_IMG = 'https://pub.example/archived.jpg';
+const STOCK_BEHIND_REAL = 'https://pub.example/story-real';
 const LOST_COPY = `${OWN}/images/news-mirror/www.cardplayer.com/0000`;
 const LIVE_VAULT = `${OWN}/magazine-assets/2026-12/live.webp`;
 const GONE_VAULT = `${OWN}/magazine-assets/2026-12/gone.webp`;
@@ -80,6 +87,9 @@ beforeEach(() => {
       { id: 'lost', title: 'Lost copy', image_url: LOST_COPY, source_url: 'https://pub.example/story-5', is_archived: false, is_published: true },
       { id: 'stock', title: 'Stock', image_url: PEXELS, source_url: 'https://pub.example/story-6', is_archived: false, is_published: true },
       { id: 'dead', title: 'Dead story', image_url: PEXELS, source_url: 'https://pub.example/removed', is_archived: false, is_published: true },
+      { id: 'old', title: 'Archived story', image_url: OLD_IMG, source_url: 'https://pub.example/story-old', is_archived: true, is_published: true },
+      { id: 'real', title: 'Stock over a real picture', image_url: PEXELS, source_url: STOCK_BEHIND_REAL, is_archived: true, is_published: true },
+      { id: 'hidden', title: 'Unpublished', image_url: OLD_IMG, source_url: 'https://pub.example/story-hidden', is_archived: true, is_published: false },
     ],
     magazine_issues: [
       { id: 'nov', issue_period: '2026-11', status: 'published', cover_image_url: LIVE_VAULT, manifest_json: { pages: [{ image: LIVE_VAULT }, { rows: [{ img: GONE_VAULT }] }] } },
@@ -95,6 +105,8 @@ beforeEach(() => {
     if (init?.method === 'HEAD') return respond(null, db.liveObjects.has(url) ? 200 : 404);
     if (url === CP_IMG) return respond(JPEG, 200, { 'content-type': 'image/jpeg' });
     if (url === BLOCKED_IMG) return respond('<html>challenge</html>', 403, { 'content-type': 'text/html' });
+    if (url === OLD_IMG || url.startsWith('https://images.pexels.com/')) return respond(JPEG, 200, { 'content-type': 'image/jpeg' });
+    if (url === STOCK_BEHIND_REAL) return respond(`<meta property="og:image" content="${CP_IMG}">`, 200, { 'content-type': 'text/html' });
     if (url === GONE_IMG || url.endsWith('/removed')) return respond('', 404);
     if (url === HTML_IMG) return respond('<html></html>', 200, { 'content-type': 'text/html' });
     if (url.includes('cardplayer.com/poker-news')) return respond('', 403);
@@ -118,21 +130,33 @@ describe('nightly image and link sweep', () => {
     const feed = db.writes.find((w) => w.table === 'social_posts');
     expect(feed?.patch).toEqual({ media_urls: [write?.patch.image_url] });
     expect(feed?.filters).toContainEqual(['metadata->>article_url', 'https://www.cardplayer.com/poker-news/1-a']);
-    expect(report.news.mirrored).toBe(1);
+    expect(report.news.mirrored).toBe(4); // cp, stock, old, real
+  });
+
+  it('copies the pictures of archived stories, which the page still shows', async () => {
+    const report = await runImageHealthSweep();
+    expect(isMirroredNewsImage(newsImageWrite('old')?.patch.image_url as string)).toBe(true);
+    expect(newsImageWrite('hidden')).toBeUndefined();
+    expect(report.news.backlogLeft).toBe(1); // only the one its publisher refuses
+  });
+
+  it('leaves no published story on a stock address, and prefers the real picture', async () => {
+    await runImageHealthSweep();
+    expect(newsImageWrite('stock')?.patch.image_url).toContain('/news-mirror/images.pexels.com/');
+    expect(newsImageWrite('real')?.patch.image_url).toContain('/news-mirror/www.cardplayer.com/');
   });
 
   it('replaces a definitely broken picture with a placeholder, never leaving it broken', async () => {
     await runImageHealthSweep();
     for (const id of ['gone', 'html', 'lost']) {
-      expect(newsImageWrite(id)?.patch.image_url).toMatch(/^https:\/\/images\.pexels\.com\//);
+      expect(newsImageWrite(id)?.patch.image_url).toContain('/news-mirror/images.pexels.com/');
     }
   });
 
   it('leaves a picture the publisher only refused as it is, since a refusal proves nothing', async () => {
     const report = await runImageHealthSweep();
     expect(newsImageWrite('blocked')).toBeUndefined();
-    expect(newsImageWrite('stock')).toBeUndefined();
-    expect(report.news.inconclusive).toBe(1);
+    expect(report.news.inconclusive).toBe(2); // live pass and backlog both tried it
   });
 
   it('stops showing a news story whose page is gone', async () => {
