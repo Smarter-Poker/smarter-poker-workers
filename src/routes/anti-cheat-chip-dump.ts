@@ -11,20 +11,30 @@
  * session, but if the same A-loses-to-B pattern recurs across many hands
  * within 24h with a high loss ratio, it's likely chip dumping.
  *
- * Execution path (Wave 2 DB + Workers hardening, 2026-12-16):
- *   Aggregates up to MAX_SCAN_HANDS (50,000) recent completed hands inside
- *   Postgres via `public.detect_chip_dump_v1(p_since, p_until, p_max_hands)`
- *   (1.26s / 0 temp spill in production EXPLAIN, replacing 100 serial
- *   PostgREST JSONB pages that exceeded 60s HTTP timeouts).
+ * Execution path (2026-12-18):
+ *   `public.detect_chip_dump_v2(p_since, p_until, p_max_hands)` reads the cash
+ *   hands stored since its last run into an hourly rollup and answers for the
+ *   window from that. It takes chips from hand_history.actions; v1 looked for
+ *   players[].chips_invested, which the engine does not write, so it could not
+ *   return a pair and this route reported hands_scanned 0 on a green run.
  *
- * Threshold:
- *   - high     = pair has 30+ hands together AND giver lost > 80% of those AND
- *                net transfer > 5000 chips
+ * Threshold, over both directions of the pair:
+ *   - high     = the pair met in 30+ pots one of them won outright AND one lost
+ *                at least 80% of those AND is down 5,000 chips or 100 big blinds
+ *                net. The big-blind arm exists because the largest blind dealt is
+ *                2: 5,000 chips alone is 2,500 big blinds in a day.
  *   - critical = same as high BUT giver's win rate vs everyone else >= 50%
  *                (the loss is targeted, not just a bad player)
+ *   Measured 2026-12-18 over 24 hours (11,354 hands, 1,811 directed pairs): 0.
  *
- * Per Tier-E v1 contract: FLAG-ONLY. Both ids in the pair get a flag row
- * (giver and receiver — admin reviews the pair-level evidence in `reason`).
+ * A run that did not look is not a clean run: no scan receipt, hands without
+ * chips, or a window the rollup does not hold all answer ok: false / 500.
+ *
+ * FLAG-ONLY. Both ids in the pair get an open row (a person reviews the pair
+ * evidence in `reason`). The type is 'collusion', the one the operator review
+ * queue files for a chip-dump pair. Never 'chip_dump': the table refuses it, and
+ * Club Arena ends a Bankroll Challenge entry and refuses promo chips on an OPEN
+ * row of that type, which would punish a player before anybody has looked.
  *
  * Auth: /cron/* middleware chain.
  */
@@ -38,21 +48,38 @@ const FLAG_DEDUPE_HOURS = 24;
 const MIN_HANDS_TOGETHER = 30;
 const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
-export const MAX_SCAN_HANDS = 50_000;
+const MIN_NET_BIG_BLINDS = 100;
+const FLAG_TYPE = 'collusion';
+export const MAX_SCAN_HANDS = 20_000;
 export const DEADLINE_MS = 90_000;
-/** Slightly above Postgres detect_chip_dump_v1 statement_timeout='30s'. */
+/** Slightly above Postgres detect_chip_dump_v2 statement_timeout='30s'. */
 export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
-interface ChipDumpRpcRow {
+interface ChipDumpPair {
   giver: string;
   receiver: string;
-  hands_together: number | string;
-  giver_losses_to_receiver: number | string;
-  net_transfer: number | string;
-  giver_total_hands: number | string;
-  giver_total_wins: number | string;
-  hands_scanned: number | string;
+  hands_together: number;
+  giver_losses_to_receiver: number;
+  receiver_losses_to_giver: number;
+  net_transfer: number;
+  net_transfer_bb: number;
+  giver_total_hands: number;
+  giver_total_wins: number;
+}
+
+interface ChipDumpRun {
+  hands_scanned: number;
+  hands_reconciled: number;
+  chips_invested: number;
+  scanned_from: string;
+  scanned_through: string;
+  catching_up: boolean;
+  window_start: string;
+  window_end: string;
+  window_fully_covered: boolean;
+  pairs_compared: number;
+  pairs: ChipDumpPair[];
 }
 
 interface ScanResult {
@@ -67,7 +94,7 @@ interface ChipDumpFlagCandidate {
   counterparty: string;
   row: {
     player_id: string;
-    flag_type: 'chip_dump';
+    flag_type: typeof FLAG_TYPE;
     severity: 'high' | 'critical';
     reason: string;
     status: 'open';
@@ -98,40 +125,53 @@ export async function antiCheatChipDump(c: Context) {
     errors: [],
   };
 
-  let rpcRows: ChipDumpRpcRow[] = [];
+  let run: Partial<ChipDumpRun> = {};
   let deadlineHit = false;
   try {
     const remainingForRpc = Math.max(0, deadlineAt - Date.now());
     const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
     const { data, error: rpcErr } = await withDeadline(
-      rpcClient.rpc('detect_chip_dump_v1', {
+      rpcClient.rpc('detect_chip_dump_v2', {
         p_since: since,
         p_until: until,
         p_max_hands: MAX_SCAN_HANDS,
       } as Record<string, unknown>),
       Math.min(RPC_DEADLINE_MS, remainingForRpc),
-      'detect_chip_dump_v1 RPC',
+      'detect_chip_dump_v2 RPC',
     );
     if (rpcErr) {
-      result.errors.push(`detect_chip_dump_v1: ${rpcErr.message}`);
+      result.errors.push(`detect_chip_dump_v2: ${rpcErr.message}`);
       return c.json({ ok: false, started_at: startedAt, ...result }, 500);
     }
-    rpcRows = (data ?? []) as ChipDumpRpcRow[];
+    run = (data ?? {}) as Partial<ChipDumpRun>;
     if (Date.now() >= deadlineAt) deadlineHit = true;
   } catch (err) {
     result.errors.push(
-      `detect_chip_dump_v1: ${err instanceof Error ? err.message : 'rpc failed'}`,
+      `detect_chip_dump_v2: ${err instanceof Error ? err.message : 'rpc failed'}`,
     );
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
-  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
-  result.pairs_scanned = rpcRows.length;
+  // "I could not tell" is never a clean run.
+  if (typeof run.hands_scanned !== 'number' || !Array.isArray(run.pairs)) {
+    result.errors.push('detect_chip_dump_v2: no scan receipt returned');
+    return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+  }
+  const handsScanned = run.hands_scanned;
+  if (handsScanned > 0 && !(Number(run.chips_invested) > 0)) {
+    result.errors.push(`detect_chip_dump_v2: ${handsScanned} hands scanned, no invested chips found`);
+    return c.json({ ok: false, started_at: startedAt, hands_scanned: handsScanned, ...result }, 500);
+  }
+  // The rolling window is short of 24 hours only while the rollup is new or
+  // catching up; an operator asking for a past window must not read a gap as clean.
+  if (scanWindow.overridden && run.window_fully_covered !== true) {
+    result.errors.push('detect_chip_dump_v2: the requested window is not fully covered by the rollup');
+  }
+  result.pairs_scanned = Number(run.pairs_compared ?? run.pairs.length);
 
   // Evaluate each aggregated pair against thresholds and build candidate flag rows.
   const candidates: ChipDumpFlagCandidate[] = [];
-  for (const row of rpcRows) {
+  for (const row of run.pairs) {
     const giver = String(row.giver ?? '');
     const receiver = String(row.receiver ?? '');
     if (!giver || !receiver || giver === receiver) continue;
@@ -139,17 +179,18 @@ export async function antiCheatChipDump(c: Context) {
     const handsTogether = Number(row.hands_together ?? 0);
     const giverLosses = Number(row.giver_losses_to_receiver ?? 0);
     const netTransfer = Number(row.net_transfer ?? 0);
+    const netBigBlinds = Number(row.net_transfer_bb ?? 0);
     const giverTotalHands = Number(row.giver_total_hands ?? 0);
     const giverTotalWins = Number(row.giver_total_wins ?? 0);
 
     if (handsTogether < MIN_HANDS_TOGETHER) continue;
     const lossRatio = giverLosses / handsTogether;
     if (lossRatio < MIN_LOSS_RATIO) continue;
-    if (netTransfer < MIN_NET_CHIPS) continue;
+    if (netTransfer < MIN_NET_CHIPS && netBigBlinds < MIN_NET_BIG_BLINDS) continue;
 
     // Round 69 fix: compute giver's win rate EXCLUDING the contaminated pair.
     const handsExcludingPair = giverTotalHands - handsTogether;
-    const winsExcludingPair = giverTotalWins;
+    const winsExcludingPair = giverTotalWins - Number(row.receiver_losses_to_giver ?? 0);
     const giverWinRateExcludingPair =
       handsExcludingPair > 0 ? winsExcludingPair / handsExcludingPair : 0;
     const severity = giverWinRateExcludingPair >= 0.5 ? 'critical' : 'high';
@@ -162,15 +203,16 @@ export async function antiCheatChipDump(c: Context) {
         counterparty,
         row: {
           player_id: playerId,
-          flag_type: 'chip_dump',
+          flag_type: FLAG_TYPE,
           severity,
           reason: JSON.stringify({
-            detector: 'chip_dump_pair_v2',
+            detector: 'chip_dump_pair_v3',
             role,
             counterparty_user_id: counterparty,
             hands_together: handsTogether,
             giver_loss_ratio: Number(lossRatio.toFixed(3)),
-            net_chips_transferred: Math.round(netTransfer),
+            net_chips_transferred: netTransfer,
+            net_big_blinds_transferred: netBigBlinds,
             giver_win_rate_excluding_pair: Number(giverWinRateExcludingPair.toFixed(3)),
             window_hours: WINDOW_HOURS,
           }),
@@ -201,7 +243,7 @@ export async function antiCheatChipDump(c: Context) {
             .from('anti_cheat_flags')
             .select('id, player_id, reason')
             .in('player_id', chunk)
-            .eq('flag_type', 'chip_dump')
+            .eq('flag_type', FLAG_TYPE)
             .eq('status', 'open')
             .gte('flagged_at', dedupeSince),
           remainingMs,
@@ -278,14 +320,23 @@ export async function antiCheatChipDump(c: Context) {
 
   return c.json({
     ok: result.errors.length === 0,
-    detector_rpc: 'detect_chip_dump_v1',
+    detector_rpc: 'detect_chip_dump_v2',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
     window_hours: WINDOW_HOURS,
     window: { start: since, end: until },
+    window_evaluated: {
+      start: run.window_start ?? null,
+      end: run.window_end ?? null,
+      fully_covered: run.window_fully_covered ?? false,
+    },
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
-    hands_truncated: handsTruncated,
+    hands_reconciled: run.hands_reconciled ?? null,
+    chips_invested: run.chips_invested ?? null,
+    scanned_from: run.scanned_from ?? null,
+    scanned_through: run.scanned_through ?? null,
+    hands_truncated: run.catching_up ?? false,
     deadline_hit: deadlineHit,
     duration_ms: Date.now() - startedMs,
     dry_run: scanWindow.dryRun,

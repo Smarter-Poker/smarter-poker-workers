@@ -2,7 +2,7 @@
 // AND ANY REMAINING DIRECT HAND_HISTORY SCANNER USES KEYSET CURSOR PAGINATION.
 // (2026-12-16, OpenClawJobStale: 15x /cron/anti-cheat-chip-dump 69-223s timeouts
 // and 3x /cron/anti-cheat-bot-timing 12-90s timeouts; Wave 2 moved chip-dump and
-// bot-timing aggregation into Postgres via detect_chip_dump_v1 / detect_bot_timing_v1).
+// bot-timing aggregation into Postgres via detect_chip_dump_v2 / detect_bot_timing_v1).
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -47,7 +47,7 @@ describe('hand_history keyset pagination & SQL RPC detector law', () => {
 
   it('pins anti-cheat-chip-dump and anti-cheat-bot-timing to their Postgres RPCs with >30s RPC timeout client and forbids raw PostgREST hand_history paging', () => {
     const chipDumpSrc = readFileSync(join(ROUTES_DIR, 'anti-cheat-chip-dump.ts'), 'utf8');
-    expect(chipDumpSrc).toMatch(/\.rpc\(\s*['"]detect_chip_dump_v1['"]/);
+    expect(chipDumpSrc).toMatch(/\.rpc\(\s*['"]detect_chip_dump_v2['"]/);
     expect(chipDumpSrc).toMatch(/getSupabaseWithTimeout\(\s*RPC_DEADLINE_MS\s*\)/);
     expect(chipDumpSrc).not.toMatch(/\.from\(\s*['"]hand_history['"]\s*\)/);
 

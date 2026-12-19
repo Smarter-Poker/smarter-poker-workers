@@ -26,8 +26,10 @@ vi.mock('../lib/scanWindow.js', () => ({
 }));
 
 interface RpcFixtureOpts {
-  rpcName: 'detect_chip_dump_v1' | 'detect_bot_timing_v1';
+  rpcName: 'detect_chip_dump_v2' | 'detect_bot_timing_v1';
   rpcRows?: object[];
+  /** The whole detect_chip_dump_v2 answer, when a test is about the receipt. */
+  rpcRun?: object | null;
   rpcError?: { message: string } | null;
   existing?: object[];
   dedupeError?: { message: string } | null;
@@ -38,6 +40,7 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
   const {
     rpcName,
     rpcRows = [],
+    rpcRun,
     rpcError = null,
     existing = [],
     dedupeError = null,
@@ -56,6 +59,19 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
     }
     if (rpcError) {
       return Promise.resolve({ data: null, error: rpcError });
+    }
+    if (name === 'detect_chip_dump_v2') {
+      const hands = (rpcRows[0] as { hands_scanned?: number } | undefined)?.hands_scanned ?? 0;
+      return Promise.resolve({
+        data: rpcRun ?? {
+          hands_scanned: hands,
+          chips_invested: hands * 10,
+          catching_up: false,
+          window_fully_covered: true,
+          pairs: rpcRows,
+        },
+        error: null,
+      });
     }
     return Promise.resolve({ data: rpcRows, error: null });
   };
@@ -144,7 +160,7 @@ describe.each([
   [
     'chip dump',
     antiCheatChipDump,
-    'detect_chip_dump_v1' as const,
+    'detect_chip_dump_v2' as const,
     2,
     CHIP_DUMP_MAX_HANDS,
     CHIP_DUMP_DEADLINE_MS,
@@ -355,7 +371,7 @@ describe('chip-dump multi-target counterparty dedupe and targeted critical tier'
       { id: 'f2', player_id: 'receiver-0', reason: JSON.stringify({ counterparty_user_id: 'giver-0' }) },
     ];
     const db = rpcDbFixture({
-      rpcName: 'detect_chip_dump_v1',
+      rpcName: 'detect_chip_dump_v2',
       rpcRows: [
         {
           giver: 'giver-0',
@@ -396,5 +412,77 @@ describe('chip-dump multi-target counterparty dedupe and targeted critical tier'
     expect(c.json).toHaveBeenCalledWith(
       expect.objectContaining({ ok: true, flags_written: 2, flags_skipped_existing: 2 }),
     );
+  });
+});
+
+describe('chip-dump says what it read and files only what a person can review', () => {
+  const pair = {
+    giver: 'giver',
+    receiver: 'receiver',
+    hands_together: 40,
+    giver_losses_to_receiver: 36,
+    receiver_losses_to_giver: 4,
+    net_transfer: 260.5,
+    net_transfer_bb: 130.3,
+    giver_total_hands: 100,
+    giver_total_wins: 34,
+  };
+  const run = {
+    hands_scanned: 500,
+    hands_reconciled: 500,
+    chips_invested: 9000,
+    catching_up: false,
+    window_fully_covered: true,
+    pairs_compared: 812,
+    pairs: [] as object[],
+  };
+  const go = async (rpcRun: object | null) => {
+    const db = rpcDbFixture({ rpcName: 'detect_chip_dump_v2', rpcRun });
+    const c = makeContext();
+    await antiCheatChipDump(c);
+    const [body, status] = vi.mocked(c.json).mock.calls[0] as unknown as [Record<string, unknown>, number?];
+    return { db, body, status };
+  };
+
+  it('reports the scanned hands when no pair is over the bar', async () => {
+    const { body, status } = await go(run);
+    expect(status).toBeUndefined();
+    expect(body).toMatchObject({ ok: true, hands_scanned: 500, pairs_scanned: 812, flags_written: 0 });
+  });
+
+  it.each([
+    ['no receipt at all', {}],
+    ['the old row shape', []],
+    ['hands with no chips in them', { ...run, chips_invested: 0 }],
+  ])('fails loudly on %s', async (_name, rpcRun) => {
+    const { body, status } = await go(rpcRun);
+    expect(status).toBe(500);
+    expect(body.ok).toBe(false);
+  });
+
+  it('a past window the rollup does not hold is not reported clean', async () => {
+    const { body } = await go({ ...run, window_fully_covered: false });
+    expect(body.ok).toBe(false);
+  });
+
+  it('files an open collusion row for each side, never chip_dump, at 100 big blinds net', async () => {
+    const { db } = await go({ ...run, pairs: [pair] });
+    expect(db.flags).toHaveLength(2);
+    for (const f of db.flags) {
+      // 30 of the giver's 34 wins came from the 60 hands away from this pair.
+      expect(f).toMatchObject({ flag_type: 'collusion', status: 'open', severity: 'critical' });
+    }
+  });
+
+  it('files nothing under the bar: too few pots, pots going both ways, or small change', async () => {
+    const { db } = await go({
+      ...run,
+      pairs: [
+        { ...pair, hands_together: 29, giver_losses_to_receiver: 29 },
+        { ...pair, giver_losses_to_receiver: 31, receiver_losses_to_giver: 9 },
+        { ...pair, net_transfer: 190, net_transfer_bb: 95 },
+      ],
+    });
+    expect(db.flags).toEqual([]);
   });
 });
