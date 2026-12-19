@@ -111,6 +111,35 @@ export async function reportReaderCheck(check: ReaderCheck, now = new Date()): P
   });
 }
 
+export const DELIVERY_ALERT_NAME = 'NewsAlertsNotSent';
+
+/**
+ * Files a Production Alert when the site would not take our "new stories" call, and clears it
+ * once it does. The first live call was refused and only this job's own log said so, inside a
+ * run marked successful (2026-12-18).
+ */
+export async function reportAlertDelivery(problem: string | null, now = new Date()): Promise<void> {
+  if (!problem) {
+    await resolveOpenOperationalAlerts({
+      source: STORY_ALERT_SOURCE,
+      alertnames: [DELIVERY_ALERT_NAME],
+      buildPayload: () => ({ summary: 'The site accepts news alerts again' }),
+    });
+    return;
+  }
+  await recordOperationalAlert({
+    source: STORY_ALERT_SOURCE,
+    eventKey: operationalEventKey(DELIVERY_ALERT_NAME, now.toISOString().slice(0, 10)),
+    alertname: DELIVERY_ALERT_NAME,
+    status: 'firing',
+    severity: 'warning',
+    payload: {
+      summary: `Followers are not being told about new stories: ${problem}`,
+      runbook: 'World Hub: pages/api/news/notify-new.js and src/lib/server/databaseServiceAuthority.js; workers: sendNewsAlerts in src/routes/news-scraper.ts.',
+    },
+  });
+}
+
 export const STORY_ALERT_SOURCE = 'news-scraper';
 export const STORY_ALERT_NAME = 'NewsStoriesNotOpening';
 

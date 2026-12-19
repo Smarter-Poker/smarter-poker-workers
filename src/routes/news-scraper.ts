@@ -51,7 +51,7 @@ import { topicFromHeadline } from '../lib/newsTopics.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
 import { RECAP_MAX_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
-import { checkNewsStoriesAsReader, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
+import { checkNewsStoriesAsReader, reportAlertDelivery, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
 
 const CONFIG = {
   MAX_ARTICLES_PER_SOURCE: 5,
@@ -1309,18 +1309,22 @@ const SUMMARY_TURN_MS = 45_000;
 /**
  * Tells the site that new stories are in. It owns who asked for alerts, and
  * claims each story once, so a repeated call cannot notify anyone twice.
+ * With nothing new it only rehearses, so a refusal shows within two hours.
+ *
+ * Signed in by database service authority, as the tournament reminders are.
+ * This VM's CRON_SECRET is not the site's and must never become so.
  */
-export async function sendNewsAlerts(): Promise<string> {
-  const secret = process.env.CRON_SECRET;
-  if (!secret) throw new Error('CRON_SECRET is not set');
-  const response = await fetch('https://smarter.poker/api/news/notify-new?hours=6&limit=10', {
+export async function sendNewsAlerts(rehearse: boolean): Promise<string> {
+  const secret = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!secret) throw new Error('SUPABASE_SERVICE_ROLE_KEY is not set');
+  const response = await fetch(`https://smarter.poker/api/news/notify-new?hours=6&limit=10${rehearse ? '&dryRun=1' : ''}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${secret}` },
     signal: AbortSignal.timeout(15_000),
   });
   const body = (await response.json().catch(() => ({}))) as { pushed?: number; recipients?: number; error?: string };
   if (!response.ok) throw new Error(`HTTP ${response.status} ${body.error ?? ''}`.trim());
-  return `${body.pushed ?? 0} sent to ${body.recipients ?? 0}`;
+  return rehearse ? `ready for ${body.recipients ?? 0}` : `${body.pushed ?? 0} sent to ${body.recipients ?? 0}`;
 }
 
 /** Open Claw drops this job at 120 seconds; leave room to answer. */
@@ -1410,6 +1414,17 @@ export async function newsScraper(c: Context) {
       }
     }
 
+    // After summaries, so an alert can carry one; beside the recaps, so it adds no time.
+    const tellFollowers = async (): Promise<void> => {
+      let problem: string | null = null;
+      try {
+        results.alerts = await sendNewsAlerts(results.totalSaved === 0);
+      } catch (err) {
+        problem = err instanceof Error ? err.message : String(err);
+        results.errors.push(`news alerts: ${problem}`);
+      }
+      await reportAlertDelivery(problem).catch((err: unknown) => { results.errors.push(`news alert report: ${String(err)}`); });
+    };
     results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
     // Stories are saved by now, so a failure in any of these costs nothing but
@@ -1420,7 +1435,9 @@ export async function newsScraper(c: Context) {
     };
     const [backlog, summaries, quiet, recaps, storyCheck] = await Promise.all([
       copyNewsBacklog(BACKLOG_TURN_MS).catch(failed('image backlog')),
-      summariseRecentStories(Date.now() + SUMMARY_TURN_MS).catch(failed('summaries')),
+      summariseRecentStories(Date.now() + SUMMARY_TURN_MS)
+        .catch(failed('summaries'))
+        .then(async (report) => { await tellFollowers(); return report; }),
       checkQuietSources().catch(failed('quiet sources')),
       Date.now() - startedAt + RECAP_MAX_MS < JOB_LIMIT_MS ? writeNewsRecaps().catch(failed('recaps')) : undefined,
       checkNewsStoriesAsReader()
@@ -1432,7 +1449,6 @@ export async function newsScraper(c: Context) {
     results.quietSources = quiet;
     results.recaps = recaps;
     results.storyCheck = storyCheck;
-    if (results.totalSaved > 0) results.alerts = await sendNewsAlerts().catch(failed('news alerts'));
 
     return c.json({
       success: true,

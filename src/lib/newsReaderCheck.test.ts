@@ -19,7 +19,7 @@ vi.mock('./supabase.js', () => ({
   } }),
 }));
 
-import { checkNewsPicturesAsReader, checkNewsStoriesAsReader, newsPictureAddresses, reportReaderCheck, reportStoryCheck } from './newsReaderCheck.js';
+import { checkNewsPicturesAsReader, checkNewsStoriesAsReader, newsPictureAddresses, reportAlertDelivery, reportReaderCheck, reportStoryCheck } from './newsReaderCheck.js';
 
 const img = (n: string) => `<img alt="x" src="/api/news/image?u=https%3A%2F%2Fpnimg.net%2F${n}.jpg&amp;w=640" width="320">`;
 const many = (tag: string, count: number) => Array.from({ length: count }, (_, i) => img(`${tag}${i}`)).join('');
@@ -36,6 +36,15 @@ beforeEach(() => {
   }));
 });
 afterEach(() => vi.unstubAllGlobals());
+
+describe('alerts about new stories', () => {
+  it('raises one alert a day when the site refuses them, and clears it after', async () => {
+    await reportAlertDelivery('HTTP 401 Unauthorized', new Date('2026-12-18T12:00:00Z'));
+    expect(calls.fired[0]).toMatchObject({ alertname: 'NewsAlertsNotSent', eventKey: 'NewsAlertsNotSent|2026-12-18', status: 'firing' });
+    await reportAlertDelivery(null);
+    expect(calls.resolved).toBe(1);
+  });
+});
 
 describe('news pictures, checked as a reader', () => {
   it('reads the exact addresses out of the page', () => {
