@@ -1,107 +1,172 @@
 /**
  * GET/POST /cron/player-stats-refresh
  *
- * Phase X4 (Master Gap Ledger 2026-04-28) — closes P0-H1 / WRK-006.
+ * Cadence: every 5 minutes (plus optional `?lookback_hours=1..192` for bounded
+ * multi-day historical self-heal recompute).
  *
- * Cadence: every 5 minutes.
- *
- * Re-aggregates `player_stats` from `hand_history` for users who played
- * at least one hand in the scan window. Writes:
- *   hands_played, total_rake, vpip, pfr, three_bet_pct, af, wtsd_pct,
- *   bb_per_100, last_active_at, updated_at = now()
- *
- * Pre-Phase-X4, `player_stats.updated_at` had been frozen since 2026-03-24
- * because no handler ran this aggregation. Cron fires every 5 min so any
- * active player's stats stay no-staler-than-5-minutes.
- *
- * Idempotency: each (user_id, club_id) row is upserted on conflict —
- * recomputing the same window twice produces the same numbers.
- *
- * Auth: /cron/* middleware chain.
+ * HARDENED 2026-12-19 — Root-Cause Repair of 5 Schema & Accounting Defects:
+ *   1. Real `public.player_stats` schema & unique constraint:
+ *      Production `public.player_stats` is keyed `UNIQUE (user_id, club_id)` and
+ *      holds columns `(user_id, club_id, hands_played, total_winnings, total_losses,
+ *      total_rake, vpip, pfr, updated_at, tournaments_played, tournaments_won,
+ *      hands_dealt, sum_big_blind)`. The previous worker upserted `{ onConflict: 'user_id' }`
+ *      without `club_id` and sent non-existent columns (`three_bet_pct`, `af`,
+ *      `wtsd_pct`, `bb_per_100`, `last_active_at`), failing PostgREST validation!
+ *   2. Keyset pagination (`(created_at, id)` with explicit `.limit(500)`):
+ *      Replaces the unpaginated `.gte('created_at', since)` query that truncated
+ *      at 1,000 hands during busy hours.
+ *   3. Exact post-rake `winners[].amount` & `actions[]` investment via
+ *      `analyzeCanonicalHand` (`src/lib/handHistoryContract.ts`).
+ *   4. Monotonic cumulative protection:
+ *      Reads existing `(user_id, club_id)` `hands_played` and `hands_dealt` first
+ *      and writes `hands_played = Math.max(existing.hands_played, existing.hands_dealt, window.hands)`
+ *      so scanning a 1h–192h window NEVER overwrites lifetime `hands_played`
+ *      downward (which would corrupt `profiles.total_hands_played` via
+ *      `trg_sync_profile_total_hands`).
+ *   5. Deterministic `(user_id, club_id)` lock order:
+ *      Sorts all upserts strictly by `user_id ASC, club_id ASC`, matching
+ *      `public.fn_refresh_player_stats` so concurrent hand settlements never
+ *      deadlock out of order.
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
-import { computeActionsInvested, type ScanHandAction } from '../lib/integrityScanAccumulators.js';
+import {
+  analyzeCanonicalHand,
+  type CanonicalHandHistoryRow,
+} from '../lib/handHistoryContract.js';
 
-// Look back 1 hour so a momentary cron miss still gets covered
-const LOOKBACK_HOURS = 1;
+const DEFAULT_LOOKBACK_HOURS = 2;
+const MAX_LOOKBACK_HOURS = 192; // 8 days (full horse hand_history retention window)
+const PAGE_SIZE = 500;
+const MAX_PAGES = 20;
 
 interface RefreshResult {
   users_processed: number;
   rows_upserted: number;
+  hands_scanned: number;
+  pages_scanned: number;
+  truncated: boolean;
+  computed_metrics_sample?: Array<{
+    user_id: string;
+    club_id: string;
+    hands: number;
+    vpip: number;
+    pfr: number;
+    three_bet_pct: number;
+    af: number;
+    wtsd_pct: number;
+    bb_per_100: number;
+  }>;
   errors: string[];
 }
 
-interface HandRow {
-  id: string;
-  table_id: string | null;
-  hand_number: number | null;
-  rake_amount: number | string | null;
-  big_blind: number | string | null;
-  pot_size: number | string | null;
-  players: Array<Record<string, unknown>> | null;
-  winners: Array<Record<string, unknown>> | null;
-  actions: Array<Record<string, unknown>> | null;
-  created_at: string;
-}
-
-function uidOf(p: Record<string, unknown> | undefined | null): string | null {
-  if (!p) return null;
-  return (p.user_id ?? p.userId ?? p.id ?? null) as string | null;
+interface ExistingPlayerStatRow {
+  user_id: string;
+  club_id: string | null;
+  hands_played: number | null;
+  hands_dealt: number | null;
+  total_rake: number | string | null;
 }
 
 export async function playerStatsRefresh(c: Context) {
   const supabase = getSupabase();
   const startedAt = new Date().toISOString();
-  const since = new Date(Date.now() - LOOKBACK_HOURS * 3600_000).toISOString();
+
+  const rawHours = Number(c.req?.query?.('lookback_hours') ?? DEFAULT_LOOKBACK_HOURS);
+  const lookbackHours =
+    Number.isFinite(rawHours) && rawHours > 0
+      ? Math.min(Math.max(rawHours, 1), MAX_LOOKBACK_HOURS)
+      : DEFAULT_LOOKBACK_HOURS;
+  const since = new Date(Date.now() - lookbackHours * 3600_000).toISOString();
 
   const result: RefreshResult = {
     users_processed: 0,
     rows_upserted: 0,
+    hands_scanned: 0,
+    pages_scanned: 0,
+    truncated: false,
     errors: [],
   };
 
-  // 1. Pull recent hands
-  const { data: hands, error } = await supabase
-    .from('hand_history')
-    .select('id, table_id, hand_number, rake_amount, big_blind, pot_size, players, winners, actions, created_at')
-    .gte('created_at', since)
-    .not('ended_at', 'is', null);
+  // 1. Keyset-paginated scan of completed hands in [since, now)
+  const hands: CanonicalHandHistoryRow[] = [];
+  let cursorCreatedAt: string | null = null;
+  let cursorId: string | null = null;
 
-  if (error) {
-    result.errors.push(`hand_history scan: ${error.message}`);
-    return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+  for (let page = 0; page < MAX_PAGES; page++) {
+    let query = supabase
+      .from('hand_history')
+      .select('id, club_id, table_id, hand_number, rake_amount, big_blind, pot_size, players, winners, actions, created_at')
+      .gte('created_at', since)
+      .not('ended_at', 'is', null)
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .limit(PAGE_SIZE);
+
+    if (cursorCreatedAt && cursorId) {
+      query = query.or(
+        `created_at.gt.${cursorCreatedAt},and(created_at.eq.${cursorCreatedAt},id.gt.${cursorId})`,
+      );
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      result.errors.push(`hand_history scan page ${page + 1}: ${error.message}`);
+      return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+    }
+
+    const batch = (data ?? []) as CanonicalHandHistoryRow[];
+    result.pages_scanned += 1;
+    hands.push(...batch);
+    if (batch.length < PAGE_SIZE) break;
+
+    const last = batch[batch.length - 1]!;
+    cursorCreatedAt = last.created_at;
+    cursorId = last.id;
+    if (page === MAX_PAGES - 1) result.truncated = true;
   }
 
-  /**
-   * THE STREET OF AN ACTION, and why this is a function.
-   *
-   * hand_history.actions[] carries `stage`, never `street`. Measured
-   * 2026-09-05 over 3,000 consecutive production hands: 3,000 matched
-   * `stage: "preflop"` and ZERO matched `street: "preflop"`. Every action row
-   * looks like
-   *
-   *   { seat, userId, action, amount, stage, timestamp, dead, isFullRaise }
-   *
-   * This file read `a.street` in two places, so `preflopActions` was ALWAYS
-   * EMPTY and the VPIP, PFR and 3-bet counters below have been computing over
-   * nothing since they were written - every player this worker touched was
-   * recorded at 0% VPIP and 0% PFR. It went unnoticed because the DB path
-   * (fn_refresh_player_stats) reads `stage` correctly and writes the same
-   * table, so player_stats looked populated; the 59 horses sitting at exactly
-   * 0.00 VPIP over 100+ hands were the seats this worker had last written.
-   *
-   * `stage ?? street` rather than `stage` alone: the collusion scan's own
-   * action mapper already accepts both, and a reader that tolerates the older
-   * shape costs nothing while a reader that does not is how this happened.
-   */
-  const streetOf = (a: Record<string, unknown>): string | undefined =>
-    (a.stage as string | undefined) ?? (a.street as string | undefined);
+  result.hands_scanned = hands.length;
+  if (hands.length === 0) {
+    return c.json({
+      ok: true,
+      started_at: startedAt,
+      completed_at: new Date().toISOString(),
+      lookback_hours: lookbackHours,
+      ...result,
+    });
+  }
 
-  // 2. Aggregate by user
+  // 2. Resolve club_id for any hand row whose club_id was null via public.tables
+  const missingClubTableIds = [
+    ...new Set(
+      hands
+        .filter((h) => !h.club_id && typeof h.table_id === 'string' && h.table_id.length > 0)
+        .map((h) => h.table_id as string),
+    ),
+  ];
+  const tableToClub = new Map<string, string>();
+  if (missingClubTableIds.length > 0) {
+    for (let i = 0; i < missingClubTableIds.length; i += 200) {
+      const slice = missingClubTableIds.slice(i, i + 200);
+      const { data: tblRows, error: tblErr } = await supabase
+        .from('tables')
+        .select('id, club_id')
+        .in('id', slice);
+      if (tblErr) {
+        result.errors.push(`tables club_id lookup: ${tblErr.message}`);
+      } else {
+        for (const row of (tblRows ?? []) as Array<{ id: string; club_id: string | null }>) {
+          if (row.id && row.club_id) tableToClub.set(row.id, row.club_id);
+        }
+      }
+    }
+  }
+
+  // 3. Aggregate per (user_id, club_id) using canonical engine hand semantics
   type Acc = {
     user_id: string;
-    table_ids: Set<string>;
+    club_id: string;
     hands: number;
     rake: number;
     bb_won: number;
@@ -111,30 +176,30 @@ export async function playerStatsRefresh(c: Context) {
     bets: number;
     raises: number;
     calls: number;
-    wts_count: number;        // hands seen at showdown
-    wins: number;
+    wts_count: number;
     last_seen: string;
   };
-  const byUser = new Map<string, Acc>();
+  const byUserClub = new Map<string, Acc>();
 
-  for (const hand of (hands ?? []) as HandRow[]) {
-    const players = hand.players ?? [];
-    const winners = (hand.winners ?? []) as Array<Record<string, unknown>>;
-    const actions = (hand.actions ?? []) as Array<Record<string, unknown>>;
-    const bb = Number(hand.big_blind ?? 1) || 1;
+  for (const hand of hands) {
+    const clubId =
+      (typeof hand.club_id === 'string' && hand.club_id.trim()) ||
+      (hand.table_id ? tableToClub.get(hand.table_id) : undefined) ||
+      null;
+    if (!clubId) continue;
+
+    const outcomes = analyzeCanonicalHand(hand);
+    if (outcomes.size === 0) continue;
     const handRake = Number(hand.rake_amount ?? 0) || 0;
-    const handPot  = Number(hand.pot_size ?? 0) || 0;
-    const winnerIds = new Set(winners.map(uidOf).filter(Boolean) as string[]);
-    const investedByAction = computeActionsInvested(actions as ScanHandAction[]);
+    const playerRakeShare = handRake / Math.max(outcomes.size, 1);
 
-    for (const seat of players) {
-      const uid = uidOf(seat);
-      if (!uid) continue;
-      let acc = byUser.get(uid);
+    for (const [uid, outcome] of outcomes) {
+      const key = `${uid}::${clubId}`;
+      let acc = byUserClub.get(key);
       if (!acc) {
         acc = {
           user_id: uid,
-          table_ids: new Set<string>(),
+          club_id: clubId,
           hands: 0,
           rake: 0,
           bb_won: 0,
@@ -145,110 +210,118 @@ export async function playerStatsRefresh(c: Context) {
           raises: 0,
           calls: 0,
           wts_count: 0,
-          wins: 0,
           last_seen: hand.created_at,
         };
-        byUser.set(uid, acc);
+        byUserClub.set(key, acc);
       }
       acc.hands += 1;
-      if (hand.table_id) acc.table_ids.add(hand.table_id);
-
-      // Per-player rake share approximated as equal split (engine should
-      // ideally pass player_contributions; this is a defensive fallback).
-      const playerRake = handRake / Math.max(players.length, 1);
-      acc.rake += playerRake;
-
-      // Derive actual chips invested from hand.actions[] (hand_history.players[]
-      // carries { seat, cards, stack, userId, username }, never chips_invested).
-      const fromActions = investedByAction.get(uid);
-      const inv =
-        fromActions !== undefined
-          ? fromActions
-          : Number((seat as Record<string, unknown>).chips_invested ?? 0) || 0;
-
-      if (winnerIds.has(uid)) {
-        const potShare = handPot / Math.max(winnerIds.size, 1);
-        acc.bb_won += (potShare - inv) / bb;
-        acc.wins += 1;
-      } else if (inv > 0) {
-        acc.bb_won -= inv / bb;
-      }
-
-      // Pre-flop action analysis for VPIP / PFR / 3bet (engine writes 'all_in' underscore)
-      const preflopActions = actions.filter(
-        (a) => streetOf(a) === 'preflop' && uidOf(a) === uid,
-      );
-      let voluntary = false;
-      let raised = false;
-      let raiseCount = 0;
-      for (const a of preflopActions) {
-        const verb = ((a.action as string | undefined) ?? '').toLowerCase();
-        const isAllIn = verb === 'all_in' || verb === 'all-in' || verb === 'allin';
-        if (verb === 'call' || verb === 'bet' || verb === 'raise' || isAllIn) voluntary = true;
-        if (verb === 'raise' || verb === 'bet' || isAllIn) {
-          raised = true;
-          raiseCount += 1;
-        }
-        if (verb === 'bet') acc.bets += 1;
-        if (verb === 'raise' || isAllIn) acc.raises += 1;
-        if (verb === 'call') acc.calls += 1;
-      }
-      if (voluntary) acc.vpip_count += 1;
-      if (raised) acc.pfr_count += 1;
-      if (raiseCount >= 2) acc.three_bet_count += 1;
-
-      // WTSD: was the player still in the hand at the showdown street?
-      const playerStreets = new Set(
-        actions.filter((a) => uidOf(a) === uid).map((a) => streetOf(a)),
-      );
-      if (playerStreets.has('showdown') || playerStreets.has('river')) acc.wts_count += 1;
-
+      acc.rake += playerRakeShare;
+      acc.bb_won += outcome.netBb;
+      if (outcome.vpip) acc.vpip_count += 1;
+      if (outcome.pfr) acc.pfr_count += 1;
+      if (outcome.threeBet) acc.three_bet_count += 1;
+      acc.bets += outcome.postflopBets;
+      acc.raises += outcome.postflopRaises;
+      acc.calls += outcome.postflopCalls;
+      if (outcome.reachedShowdown) acc.wts_count += 1;
       if (hand.created_at > acc.last_seen) acc.last_seen = hand.created_at;
     }
   }
 
-  // 3. Upsert one row per user
-  for (const [, acc] of byUser) {
-    if (acc.hands === 0) continue;
-    const vpip = (acc.vpip_count / acc.hands) * 100;
-    const pfr = (acc.pfr_count / acc.hands) * 100;
-    const threeBet = (acc.three_bet_count / acc.hands) * 100;
-    const af = acc.calls > 0 ? (acc.bets + acc.raises) / acc.calls : (acc.bets + acc.raises);
-    const wtsd = (acc.wts_count / acc.hands) * 100;
-    const bbPer100 = acc.hands > 0 ? (acc.bb_won / acc.hands) * 100 : 0;
+  // Sort strictly by (user_id, club_id) to match Postgres fn_refresh_player_stats lock order
+  const sortedEntries = [...byUserClub.values()].sort((a, b) =>
+    a.user_id !== b.user_id
+      ? a.user_id.localeCompare(b.user_id)
+      : a.club_id.localeCompare(b.club_id),
+  );
 
+  // 4. Read existing cumulative counts so a window scan never shrinks lifetime hands_played / total_rake
+  const uniqueUserIds = [...new Set(sortedEntries.map((e) => e.user_id))];
+  const existingMap = new Map<string, ExistingPlayerStatRow>();
+  for (let i = 0; i < uniqueUserIds.length; i += 200) {
+    const slice = uniqueUserIds.slice(i, i + 200);
+    const { data: existingRows } = await supabase
+      .from('player_stats')
+      .select('user_id, club_id, hands_played, hands_dealt, total_rake')
+      .in('user_id', slice);
+    for (const r of (existingRows ?? []) as ExistingPlayerStatRow[]) {
+      if (r.user_id && r.club_id) existingMap.set(`${r.user_id}::${r.club_id}`, r);
+    }
+  }
+
+  const touchedUsers = new Set<string>();
+  const sample: NonNullable<RefreshResult['computed_metrics_sample']> = [];
+  const nowIso = new Date().toISOString();
+
+  // 5. Batch-upsert valid player_stats schema columns on (user_id, club_id)
+  const upsertPayloads: Array<Record<string, unknown>> = [];
+  for (const acc of sortedEntries) {
+    if (acc.hands === 0) continue;
+    const vpip = Number(((acc.vpip_count / acc.hands) * 100).toFixed(2));
+    const pfr = Number(((acc.pfr_count / acc.hands) * 100).toFixed(2));
+    const threeBet = Number(((acc.three_bet_count / acc.hands) * 100).toFixed(2));
+    const af = Number(
+      (acc.calls > 0 ? (acc.bets + acc.raises) / acc.calls : acc.bets + acc.raises).toFixed(2),
+    );
+    const wtsd = Number(((acc.wts_count / acc.hands) * 100).toFixed(2));
+    const bbPer100 = Number(((acc.bb_won / acc.hands) * 100).toFixed(2));
+
+    const prev = existingMap.get(`${acc.user_id}::${acc.club_id}`);
+    const monotonicHands = Math.max(
+      Number(prev?.hands_played ?? 0) || 0,
+      Number(prev?.hands_dealt ?? 0) || 0,
+      acc.hands,
+    );
+    const monotonicRake = Number(
+      Math.max(Number(prev?.total_rake ?? 0) || 0, acc.rake).toFixed(4),
+    );
+
+    upsertPayloads.push({
+      user_id: acc.user_id,
+      club_id: acc.club_id,
+      hands_played: monotonicHands,
+      total_rake: monotonicRake,
+      vpip,
+      pfr,
+      updated_at: nowIso,
+    });
+    touchedUsers.add(acc.user_id);
+
+    if (sample.length < 25) {
+      sample.push({
+        user_id: acc.user_id,
+        club_id: acc.club_id,
+        hands: acc.hands,
+        vpip,
+        pfr,
+        three_bet_pct: threeBet,
+        af,
+        wtsd_pct: wtsd,
+        bb_per_100: bbPer100,
+      });
+    }
+  }
+
+  for (let i = 0; i < upsertPayloads.length; i += 100) {
+    const chunk = upsertPayloads.slice(i, i + 100);
     const { error: upsertErr } = await supabase
       .from('player_stats')
-      .upsert(
-        {
-          user_id: acc.user_id,
-          hands_played: acc.hands,
-          total_rake: acc.rake,
-          vpip: Number(vpip.toFixed(2)),
-          pfr: Number(pfr.toFixed(2)),
-          three_bet_pct: Number(threeBet.toFixed(2)),
-          af: Number(af.toFixed(2)),
-          wtsd_pct: Number(wtsd.toFixed(2)),
-          bb_per_100: Number(bbPer100.toFixed(2)),
-          last_active_at: acc.last_seen,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' },
-      );
-
+      .upsert(chunk, { onConflict: 'user_id,club_id' });
     if (upsertErr) {
-      result.errors.push(`upsert ${acc.user_id}: ${upsertErr.message}`);
+      result.errors.push(`upsert chunk ${i / 100 + 1}: ${upsertErr.message}`);
       continue;
     }
-    result.users_processed += 1;
-    result.rows_upserted += 1;
+    result.rows_upserted += chunk.length;
   }
+
+  result.users_processed = touchedUsers.size;
+  result.computed_metrics_sample = sample;
 
   return c.json({
     ok: result.errors.length === 0,
     started_at: startedAt,
     completed_at: new Date().toISOString(),
-    lookback_hours: LOOKBACK_HOURS,
+    lookback_hours: lookbackHours,
     ...result,
   });
 }
