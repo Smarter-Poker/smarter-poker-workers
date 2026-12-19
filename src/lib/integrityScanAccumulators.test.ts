@@ -81,4 +81,36 @@ describe('streamed integrity aggregation equivalence', () => {
     for (const [key, p] of acc.pairs) expect(ref.userVsUserStats.get(key)).toEqual({ hands: p.hands_together, wins: 0 });
     expect(pairDecisions(acc.pairs, acc.userTotals)).toEqual(pairDecisions(ref.pairs, ref.userTotals));
   });
+
+  it('derives real chips invested from hand.actions[] when players[] carries engine shape without chips_invested', () => {
+    const acc = new ChipDumpAccumulator();
+    acc.addHand({
+      id: 'real-engine-hand-1',
+      created_at: '2026-12-18T12:00:00Z',
+      pot_size: 179,
+      players: [
+        { userId: 'dumper' },
+        { userId: 'receiver' },
+        { userId: 'bystander' },
+      ],
+      winners: [{ userId: 'receiver' }],
+      actions: [
+        { userId: 'dumper', stage: 'preflop', action: 'sb', amount: 1 },
+        { userId: 'receiver', stage: 'preflop', action: 'bb', amount: 2 },
+        { userId: 'bystander', stage: 'preflop', action: 'post', amount: 1, dead: true },
+        { userId: 'bystander', stage: 'preflop', action: 'call', amount: 2 },
+        { userId: 'dumper', stage: 'preflop', action: 'raise', amount: 8 },
+        { userId: 'receiver', stage: 'preflop', action: 'call', amount: 6 },
+        { userId: 'bystander', stage: 'preflop', action: 'fold', amount: 0 },
+        { userId: 'dumper', stage: 'flop', action: 'all_in', amount: 100 },
+        { userId: 'receiver', stage: 'flop', action: 'call', amount: 80 },
+        { userId: 'dumper', stage: 'flop', action: 'return', amount: 20 },
+      ],
+    });
+
+    // dumper invested: preflop raise-to 8 + flop all_in 100 - return 20 = 88
+    expect(acc.pairs.get('dumper|receiver')?.net_transfer).toBe(88);
+    // bystander invested: dead 1 + call 2 = 3
+    expect(acc.pairs.get('bystander|receiver')?.net_transfer).toBe(3);
+  });
 });

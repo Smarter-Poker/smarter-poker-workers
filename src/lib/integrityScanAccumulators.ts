@@ -79,10 +79,21 @@ export interface ScanPlayer {
   chips_invested?: number;
   chips_won?: number;
 }
+export interface ScanHandAction {
+  userId?: string;
+  user_id?: string;
+  playerId?: string;
+  stage?: string;
+  street?: string;
+  action?: string;
+  amount?: number | string;
+  dead?: boolean;
+}
 export interface ChipDumpHand {
   id: string;
   players: ScanPlayer[] | null;
   winners: ScanPlayer[] | null;
+  actions?: ScanHandAction[] | null;
   pot_size: number | string | null;
   created_at: string;
 }
@@ -96,6 +107,41 @@ export interface ChipDumpPair {
 const uidOf = (player: ScanPlayer | null | undefined) =>
   player?.user_id ?? player?.userId ?? player?.id ?? null;
 
+const STREET_TOTAL_VERBS = new Set(['bet', 'raise', 'all_in', 'all-in', 'allin']);
+
+export function computeActionsInvested(actions: ScanHandAction[] | null | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  if (!Array.isArray(actions) || actions.length === 0) return out;
+  const parsed: Array<{ uid: string; stage: string; verb: string; amount: number; dead: boolean; ord: number }> = [];
+  for (let i = 0; i < actions.length; i++) {
+    const a = actions[i];
+    if (!a) continue;
+    const uid = String(a.userId ?? a.user_id ?? a.playerId ?? '').trim();
+    if (!uid || uid === 'system') continue;
+    const amount = typeof a.amount === 'number' ? a.amount : Number(a.amount);
+    if (!Number.isFinite(amount) || amount === 0) continue;
+    const stage = String(a.stage ?? a.street ?? 'preflop').toLowerCase();
+    const verb = String(a.action ?? '').toLowerCase();
+    parsed.push({ uid, stage, verb, amount, dead: a.dead === true, ord: i });
+  }
+  const lastLevel = new Map<string, number>();
+  for (const item of parsed) {
+    if (!item.dead && STREET_TOTAL_VERBS.has(item.verb)) {
+      lastLevel.set(`${item.uid}::${item.stage}`, item.ord);
+    }
+  }
+  for (const item of parsed) {
+    const lvl = lastLevel.get(`${item.uid}::${item.stage}`);
+    let delta = 0;
+    if (item.verb === 'return') delta = -item.amount;
+    else if (item.dead) delta = item.amount;
+    else if (lvl !== undefined && item.ord < lvl) delta = 0;
+    else delta = item.amount;
+    if (delta !== 0) out.set(item.uid, (out.get(item.uid) ?? 0) + delta);
+  }
+  return out;
+}
+
 export class ChipDumpAccumulator {
   readonly pairs = new Map<string, ChipDumpPair>();
   readonly userTotals = new Map<string, { hands: number; wins: number }>();
@@ -103,6 +149,7 @@ export class ChipDumpAccumulator {
   addHand(hand: ChipDumpHand): void {
     const players = hand.players ?? [];
     const winnerIds = new Set((hand.winners ?? []).map(uidOf).filter(Boolean) as string[]);
+    const investedByAction = computeActionsInvested(hand.actions);
     for (const player of players) {
       const uid = uidOf(player);
       if (!uid) continue;
@@ -116,7 +163,9 @@ export class ChipDumpAccumulator {
     for (const player of players) {
       const giverId = uidOf(player);
       if (!giverId || giverId === winnerId) continue;
-      const invested = Number(player.chips_invested ?? 0) || 0;
+      const fromActions = investedByAction.get(giverId);
+      const invested =
+        fromActions !== undefined ? fromActions : Number(player.chips_invested ?? 0) || 0;
       if (invested <= 0) continue;
       const key = `${giverId}|${winnerId}`;
       const pair = this.pairs.get(key) ?? {
