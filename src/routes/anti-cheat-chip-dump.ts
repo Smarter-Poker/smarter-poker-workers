@@ -50,9 +50,9 @@ const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
 const MIN_NET_BIG_BLINDS = 100;
 const FLAG_TYPE = 'collusion';
-export const MAX_SCAN_HANDS = 20_000;
+export const MAX_SCAN_HANDS = 10_000;
 export const DEADLINE_MS = 90_000;
-/** Slightly above Postgres detect_chip_dump_v2 statement_timeout='30s'. */
+/** Above detect_chip_dump_v2's own statement_timeout ('10s'), so Postgres answers first. */
 export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
