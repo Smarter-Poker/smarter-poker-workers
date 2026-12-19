@@ -5,25 +5,31 @@
  *
  * Cadence: hourly.
  *
- * Detector goal: identify users whose action timing is too consistent to be
- * human. Real humans' inter-action delay has a positive standard deviation
- * — they pause to think, look at chat, refill their drink. Bots running an
- * action policy hit the server within a tight ms window.
+ * Detector goal: identify users whose voluntary turn reaction timing is too
+ * consistent to be human. Real humans and properly jittered horses have a
+ * standard deviation > 1,000 ms across same-street decisions; deterministic or
+ * tight-interval bots hit the server within a narrow ms window.
  *
- * Execution path (Wave 2 DB + Workers hardening, 2026-12-16):
- *   Aggregates per-hand sorted per-user action timing deltas inside Postgres
- *   via `public.detect_bot_timing_v1(p_since, p_until, p_max_hands)` (2.43s /
- *   0 temp spill in production EXPLAIN, replacing 40 serial PostgREST JSONB
- *   pages that took 49s+ over the network).
+ * Execution path (2026-12-18, Club Arena migration 20261219033019):
+ *   `public.detect_bot_timing_v2(p_since, p_until, p_max_hands)` walks each
+ *   hand's chronological `actions` array WITH ORDINALITY and measures each
+ *   voluntary player decision's latency from the immediately preceding event
+ *   on the SAME street (excluding forced blinds/antes, uncalled bet returns,
+ *   show/muck events, and street-deal boundaries).
+ *   `v1` partitioned `lag(ts)` by `user_id` within one hand — dropping every
+ *   single-action hand, measuring all other seats' random think times between
+ *   streets, and returning `[]` (`hands_scanned: 0`) whenever nobody passed
+ *   `HAVING`.
+ *
+ * A run that could not look is never a clean run: missing receipt or >= 5
+ * playable hands with 0 sampled turn decisions answers HTTP 500 (`ok: false`).
  *
  * Flag thresholds:
  *   - critical = std-dev < 50ms over 1000+ actions
  *   - high     = std-dev < 100ms over 500+ actions
  *   - medium   = std-dev < 150ms over 200+ actions
  *
- * Per Tier-E v1: FLAG-ONLY. Auto-block deferred to v1.1 after we tune the
- * false-positive rate from real flag data.
- *
+ * FLAG-ONLY. Horses and humans go through identical rules (CLAUDE.md 10.5).
  * Auth: /cron/* middleware chain.
  */
 import type { Context } from 'hono';
@@ -35,16 +41,27 @@ const LOOKBACK_DAYS = 7;
 const FLAG_DEDUPE_HOURS = 24;
 export const MAX_SCAN_HANDS = 20_000;
 export const DEADLINE_MS = 90_000;
-/** Slightly above Postgres detect_bot_timing_v1 statement_timeout='30s'. */
+/** Above Postgres detect_bot_timing_v2 statement_timeout ('25s') so Postgres answers first. */
 export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
-interface BotTimingRpcRow {
+interface BotTimingSuspect {
   user_id: string;
+  is_horse?: boolean;
   sample_count: number | string;
   mean_ms: number | string;
   std_ms: number | string;
-  hands_scanned: number | string;
+}
+
+interface BotTimingRun {
+  hands_scanned: number;
+  playable_hands: number;
+  decisions_sampled: number;
+  users_evaluated: number;
+  window_start: string;
+  window_end: string;
+  truncated: boolean;
+  suspects: BotTimingSuspect[];
 }
 
 interface ScanResult {
@@ -86,45 +103,69 @@ export async function antiCheatBotTiming(c: Context) {
     errors: [],
   };
 
-  let rpcRows: BotTimingRpcRow[] = [];
+  let run: Partial<BotTimingRun> = {};
   let deadlineHit = false;
   try {
     const remainingForRpc = Math.max(0, deadlineAt - Date.now());
     const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
     const { data, error: rpcErr } = await withDeadline(
-      rpcClient.rpc('detect_bot_timing_v1', {
+      rpcClient.rpc('detect_bot_timing_v2', {
         p_since: since,
         p_until: until,
         p_max_hands: MAX_SCAN_HANDS,
       } as Record<string, unknown>),
       Math.min(RPC_DEADLINE_MS, remainingForRpc),
-      'detect_bot_timing_v1 RPC',
+      'detect_bot_timing_v2 RPC',
     );
     if (rpcErr) {
-      result.errors.push(`detect_bot_timing_v1: ${rpcErr.message}`);
+      result.errors.push(`detect_bot_timing_v2: ${rpcErr.message}`);
       return c.json({ ok: false, started_at: startedAt, ...result }, 500);
     }
-    rpcRows = (data ?? []) as BotTimingRpcRow[];
+    run = (data ?? {}) as Partial<BotTimingRun>;
     if (Date.now() >= deadlineAt) deadlineHit = true;
   } catch (err) {
     result.errors.push(
-      `detect_bot_timing_v1: ${err instanceof Error ? err.message : 'rpc failed'}`,
+      `detect_bot_timing_v2: ${err instanceof Error ? err.message : 'rpc failed'}`,
     );
     return c.json({ ok: false, started_at: startedAt, ...result }, 500);
   }
 
-  const handsScanned = Number(rpcRows[0]?.hands_scanned ?? 0);
-  const handsTruncated = handsScanned >= MAX_SCAN_HANDS;
+  if (typeof run.hands_scanned !== 'number' || !Array.isArray(run.suspects)) {
+    result.errors.push('detect_bot_timing_v2: no scan receipt returned');
+    return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+  }
+  const handsScanned = run.hands_scanned;
+  const playableHands = Number(run.playable_hands ?? handsScanned);
+  const decisionsSampled = Number(run.decisions_sampled ?? 0);
+  if (playableHands >= 5 && !(decisionsSampled > 0)) {
+    result.errors.push(
+      `detect_bot_timing_v2: ${playableHands} playable hands scanned, 0 turn decisions sampled`,
+    );
+    return c.json(
+      {
+        ok: false,
+        started_at: startedAt,
+        hands_scanned: handsScanned,
+        decisions_sampled: decisionsSampled,
+        ...result,
+      },
+      500,
+    );
+  }
+
+  const handsTruncated = Boolean(run.truncated ?? handsScanned >= MAX_SCAN_HANDS);
+  result.users_scanned = Number(run.users_evaluated ?? 0);
 
   const candidates: BotTimingFlagRow[] = [];
-  for (const row of rpcRows) {
+  let matchedUsers = 0;
+  for (const row of run.suspects) {
     const userId = String(row.user_id ?? '');
     if (!userId) continue;
     const sampleCount = Number(row.sample_count ?? 0);
     const mean = Number(row.mean_ms ?? 0);
     const std = Number(row.std_ms ?? 0);
     if (sampleCount < 200) continue;
-    result.users_scanned += 1;
+    matchedUsers += 1;
 
     let severity: 'medium' | 'high' | 'critical' | null = null;
     if (std < 50 && sampleCount >= 1000) severity = 'critical';
@@ -137,7 +178,7 @@ export async function antiCheatBotTiming(c: Context) {
       flag_type: 'bot_timing',
       severity,
       reason: JSON.stringify({
-        detector: 'bot_action_timing_variance_v1',
+        detector: 'bot_action_timing_variance_v2',
         actions_sampled: sampleCount,
         mean_delta_ms: Math.round(mean),
         std_delta_ms: Math.round(std),
@@ -146,8 +187,10 @@ export async function antiCheatBotTiming(c: Context) {
       status: 'open',
     });
   }
+  if (result.users_scanned < matchedUsers) {
+    result.users_scanned = matchedUsers;
+  }
 
-  // Batched dedupe SELECT + bulk INSERT (replaces N+1 per-user serial queries).
   if (candidates.length > 0 && !deadlineHit) {
     const uniquePlayerIds = [...new Set(candidates.map((cand) => cand.player_id))];
     const existingPlayers = new Set<string>();
@@ -234,13 +277,14 @@ export async function antiCheatBotTiming(c: Context) {
 
   return c.json({
     ok: result.errors.length === 0,
-    detector_rpc: 'detect_bot_timing_v1',
+    detector_rpc: 'detect_bot_timing_v2',
     started_at: startedAt,
     completed_at: new Date().toISOString(),
     lookback_days: LOOKBACK_DAYS,
     window: { start: since, end: until },
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
+    decisions_sampled: decisionsSampled,
     hands_truncated: handsTruncated,
     deadline_hit: deadlineHit,
     duration_ms: Date.now() - startedMs,
