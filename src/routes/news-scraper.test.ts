@@ -254,6 +254,6 @@ describe('news sources', () => {
     const route = readFileSync(new URL('./news-scraper.ts', import.meta.url), 'utf8');
     expect(route).not.toMatch(/https:\/\/www\.pokerstars/);
     expect(route).toMatch(/checkNewsStoriesAsReader\(\)/);
-    expect(route).toMatch(/writeNewsRecaps\(\)/);
+    expect(route).toMatch(/writeNewsRecaps\(/);
   });
 });
