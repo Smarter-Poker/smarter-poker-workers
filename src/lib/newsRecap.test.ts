@@ -6,6 +6,7 @@ const state = vi.hoisted(() => ({
   answers: [] as string[],
   prompts: [] as string[],
   efforts: [] as unknown[],
+  headers: [] as Array<Record<string, string>>,
   status: 200,
   html: '',
 }));
@@ -17,7 +18,12 @@ vi.mock('./grok.js', () => ({
     return { choices: [{ message: { content: state.answers.shift() ?? '{}' } }] };
   } } } }),
 }));
-vi.mock('./newsImageMirror.js', () => ({ guardedFetch: async () => new Response(state.html, { status: state.status }) }));
+vi.mock('./newsImageMirror.js', () => ({
+  guardedFetch: async (_url: string, headers: Record<string, string>) => {
+    state.headers.push(headers);
+    return new Response(state.html, { status: state.status });
+  },
+}));
 vi.mock('./supabase.js', () => ({
   getSupabase: () => ({ from: () => {
     const q: Record<string, unknown> = {};
@@ -53,17 +59,20 @@ describe('what may be published as a recap', () => {
   it('accepts an original recap of the stated facts', () => expect(checkRecap(GOOD, TITLE, SOURCE)).toBeNull());
   it.each([
     ['a changed prize', GOOD.replace('$84,000', '$94,000'), /number not in source/],
-    ['an invented count', GOOD.replace('a crucial early double', 'three crucial early doubles'), /number word/],
+    ['an invented count', GOOD.replace('a crucial early double', 'three crucial early doubles'), /number word not in source: three/],
     ['an invented person', GOOD.replace('against Ben Cole', 'against Dana Cole'), /name not in source: Dana/],
     ['money without its sign and commas', GOOD.replace('$84,000', '84000'), /as written: 84000/],
     ['money written out', GOOD.replace('412 entries in Tampa', '412 dollars in Tampa'), /money written out/],
-    ['sentences without commas', GOOD.replace(/, /g, ' '), /missing commas/],
+    ['sentences without commas', GOOD.replace(/, /g, ' '), /missing commas: found 0 commas followed by a space, need at least 2/],
     ['an invented person opening a sentence', GOOD.replace('Cole had led', 'Dana Cole had led'), /name not in source: Dana/],
     ['copied sentences', GOOD.replace('It is due back in the same room in March.', 'The next edition will return to the same room in March.').replace('The tournament cleared', 'Organizers said the event beat its $500,000 guarantee by a wide margin. The tournament cleared'), /copied wording/],
     ['a quotation', `${GOOD} "It feels great," Ruiz said.`, /format/],
     ['a link', `${GOOD} See https://example.com`, /format/],
     ['a stub', 'Ana Ruiz won.', /length/],
   ])('refuses %s', (_name, recap, reason) => expect(checkRecap(recap, TITLE, SOURCE)).toMatch(reason));
+  it('accepts an ordinary preposition opening a sentence before a known name', () => {
+    expect(checkRecap(GOOD.replace('Cole had led', 'Despite Ben Cole leading'), TITLE, SOURCE)).toBeNull();
+  });
 });
 
 describe('writing recaps', () => {
@@ -73,6 +82,7 @@ describe('writing recaps', () => {
     state.answers = [];
     state.prompts = [];
     state.efforts = [];
+    state.headers = [];
     state.status = 200;
     state.html = `<article>${SOURCE.split('\n').map((p) => `<p>${p}</p>`).join('')}</article>`;
   });
@@ -111,10 +121,11 @@ describe('writing recaps', () => {
     expect(state.updates).toEqual([{ tags: ['news', RECAP_SKIPPED_TAG] }]);
   });
 
-  it('never lets the model think past its time limit', async () => {
+  it('never lets the model think past its time limit and fetches with a browser user-agent', async () => {
     state.answers = [answer(GOOD), FINE];
     await writeNewsRecaps();
     expect(state.efforts).toEqual(['low', 'low']);
+    expect(state.headers[0]?.['User-Agent']).toMatch(/Mozilla\/5\.0.*Safari/);
   });
 
   it('respects a publisher that refuses, and retries a passing fault', async () => {
@@ -124,6 +135,13 @@ describe('writing recaps', () => {
     state.updates = [];
     state.status = 503;
     expect((await writeNewsRecaps()).errors[0]).toMatch(/503/);
+    expect(state.updates).toEqual([]);
+  });
+
+  it('stops cleanly without marking recap-skipped when the job deadline is already close', async () => {
+    const now = Date.now();
+    const res = await writeNewsRecaps(now, now + 5_000);
+    expect(res.written).toBe(0);
     expect(state.updates).toEqual([]);
   });
 });

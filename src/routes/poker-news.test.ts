@@ -11,6 +11,15 @@ vi.mock('../lib/content-engine/ClipSupply.js', () => ({
   newsSources: mocks.newsSources,
 }));
 
+vi.mock('../lib/newsImageMirror.js', () => ({
+  isMirroredNewsImage: (u: string | null | undefined) => Boolean(u && u.includes('/news-mirror/')),
+  mirrorNewsImage: vi.fn(async (u: string) => `https://kuklfnapbkmacvwxktbh.supabase.co/storage/v1/object/public/images/news-mirror/test/${encodeURIComponent(u)}`),
+}));
+
+vi.mock('./news-scraper.js', () => ({
+  articlePicture: vi.fn(async () => 'https://www.pokernews.com/img/lead.jpg'),
+}));
+
 vi.mock('../lib/supabase.js', () => ({
   getSupabase: () => ({
     rpc: (_fn: string, params: Record<string, unknown>) => {
@@ -116,7 +125,49 @@ describe('poker-news route', () => {
       feeds_succeeded: 1,
     });
     expect(mocks.insertedNews).toHaveLength(1);
+    expect(mocks.insertedNews[0]).toMatchObject({
+      summary: null,
+      read_time: null,
+      tags: [],
+      category: 'tournament',
+    });
+    expect(String(mocks.insertedNews[0]?.image_url)).toContain('/news-mirror/');
     expect(mocks.rpcPosts).toHaveLength(1);
+    expect(String((mocks.rpcPosts[0]?.p_media_urls as string[])?.[0])).toContain('/news-mirror/');
+  });
+
+  it('skips US-blocked PokerStars feeds and links, and classifies results with topicFromHeadline', async () => {
+    mocks.newsSources.mockResolvedValue([
+      { id: 'ps', name: 'PokerStars Blog', feed_url: 'https://www.pokerstarsblog.com/en/feed/', fallback_urls: null },
+      { id: '1', name: 'PokerNews', feed_url: 'https://www.pokernews.com/rss.php', fallback_urls: null },
+    ]);
+    const rss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>PokerNews</title>
+<item>
+  <title>French Pro Julien Sitbon Wins WSOP Paradise $5,300 Closer for Second Bracelet</title>
+  <link>https://www.pokerstars.com/news/blocked.htm</link>
+  <pubDate>Thu, 18 Dec 2026 04:02:00 GMT</pubDate>
+</item>
+<item>
+  <title>French Pro Julien Sitbon Wins WSOP Paradise $5,300 Closer for Second Bracelet</title>
+  <link>https://www.pokernews.com/news/sitbon.htm</link>
+  <pubDate>Thu, 18 Dec 2026 04:02:00 GMT</pubDate>
+  <description>Sponsored RSS snippet that must not block our original summary.</description>
+</item>
+</channel></rss>`;
+    globalThis.fetch = vi.fn(async () => new Response(rss, { status: 200 })) as unknown as typeof fetch;
+
+    const c = context();
+    await pokerNews(c as never);
+    expect(c.captured.status).toBe(200);
+    expect(c.captured.body.feeds_attempted).toBe(1);
+    expect(mocks.insertedNews[0]).toMatchObject({
+      source_url: 'https://www.pokernews.com/news/sitbon.htm',
+      category: 'results',
+      summary: null,
+      read_time: null,
+      tags: [],
+    });
   });
 
   it('returns HTTP 503 with success:false when every configured feed fails instead of lying "No news available"', async () => {

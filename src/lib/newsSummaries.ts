@@ -30,8 +30,17 @@ const MIN_WORDS = 120;
 const WORDS_PER_MINUTE = 225;
 const MAX_ARTICLE_CHARS = 14_000;
 const COPIED_RUN = 8;
-const BROWSER_UA =
+export const BROWSER_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+export const SENTENCE_OPENERS = new Set([
+  'a', 'an', 'the', 'in', 'on', 'at', 'by', 'to', 'for', 'from', 'with',
+  'after', 'before', 'during', 'since', 'until', 'under', 'over', 'amid',
+  'despite', 'while', 'when', 'where', 'although', 'though', 'because', 'if',
+  'as', 'both', 'all', 'each', 'every', 'no', 'not', 'only', 'just', 'even',
+  'still', 'now', 'later', 'earlier', 'here', 'there', 'this', 'that',
+  'these', 'those', 'his', 'her', 'their', 'its',
+]);
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“', ndash: '–', mdash: '—', hellip: '…', pound: '£', euro: '€' };
 
@@ -78,9 +87,15 @@ export function needsAPerson(title: string, article: string): boolean {
   return PEOPLE_AT_RISK.test(title) || PEOPLE_AT_RISK.test(article.slice(0, 1_000));
 }
 
-/** Capitalised words, apart from the one that starts each sentence. */
+/** Capitalised words, apart from an ordinary word that starts a sentence. */
 const namesIn = (text: string) => text.split(/(?<=[.!?]["”’)]*)\s+/)
-  .flatMap((sentence) => [...sentence.matchAll(/\p{Lu}[\p{L}'’-]+/gu)].filter((m) => (m.index ?? 0) > 0).map((m) => m[0]));
+  .flatMap((sentence) => [...sentence.matchAll(/\p{Lu}[\p{L}'’-]+/gu)]
+    .filter((m) => {
+      if ((m.index ?? 0) > 0) return true;
+      const startsName = /^\s+\p{Lu}/u.test(sentence.slice((m.index ?? 0) + m[0].length));
+      return startsName && !SENTENCE_OPENERS.has(m[0].toLowerCase().replace(/[’']/g, "'").replace(/'s?$/, ''));
+    })
+    .map((m) => m[0]));
 
 const numbersIn = (text: string) => (text.match(/\d[\d,.]*/g) ?? []).map((n) => n.replace(/,/g, '').replace(/\.$/, ''));
 
@@ -146,7 +161,7 @@ export async function writeSummary(title: string, article: string): Promise<Writ
     const names = (Array.isArray(parsed.names) ? parsed.names : [])
       .filter((n): n is string => typeof n === 'string')
       .map((n) => n.replace(/\s+/g, ' ').trim())
-      .filter((n) => n.length >= 3 && n.length <= 60 && ![TIMED_TAG, NO_SUMMARY_TAG].includes(n.toLowerCase()) && haystack.includes(n.toLowerCase()));
+      .filter((n) => n.length >= 3 && n.length <= 60 && ![TIMED_TAG, NO_SUMMARY_TAG, 'recap-skipped'].includes(n.toLowerCase()) && haystack.includes(n.toLowerCase()));
     return { summary, topic: isNewsTopic(parsed.topic) ? parsed.topic : null, names: [...new Set(names)].slice(0, 6) };
   }
   return null;

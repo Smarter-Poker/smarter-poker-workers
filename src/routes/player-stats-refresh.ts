@@ -21,6 +21,7 @@
  */
 import type { Context } from 'hono';
 import { getSupabase } from '../lib/supabase.js';
+import { computeActionsInvested, type ScanHandAction } from '../lib/integrityScanAccumulators.js';
 
 // Look back 1 hour so a momentary cron miss still gets covered
 const LOOKBACK_HOURS = 1;
@@ -124,6 +125,7 @@ export async function playerStatsRefresh(c: Context) {
     const handRake = Number(hand.rake_amount ?? 0) || 0;
     const handPot  = Number(hand.pot_size ?? 0) || 0;
     const winnerIds = new Set(winners.map(uidOf).filter(Boolean) as string[]);
+    const investedByAction = computeActionsInvested(actions as ScanHandAction[]);
 
     for (const seat of players) {
       const uid = uidOf(seat);
@@ -156,30 +158,23 @@ export async function playerStatsRefresh(c: Context) {
       const playerRake = handRake / Math.max(players.length, 1);
       acc.rake += playerRake;
 
-      // bb_won: winners get +pot_in_bb-net_invested (approx: pot/bb if winner)
+      // Derive actual chips invested from hand.actions[] (hand_history.players[]
+      // carries { seat, cards, stack, userId, username }, never chips_invested).
+      const fromActions = investedByAction.get(uid);
+      const inv =
+        fromActions !== undefined
+          ? fromActions
+          : Number((seat as Record<string, unknown>).chips_invested ?? 0) || 0;
+
       if (winnerIds.has(uid)) {
-        acc.bb_won += handPot / bb;
+        const potShare = handPot / Math.max(winnerIds.size, 1);
+        acc.bb_won += (potShare - inv) / bb;
         acc.wins += 1;
-      } else {
-        /**
-         * KNOWN GAP, stated rather than hidden. `chips_invested` IS NOT IN THE
-         * DATA. A production seat object is { seat, cards, stack, userId,
-         * username } and nothing else, verified 2026-09-05, so this branch has
-         * always subtracted zero and `bb_won` is a sum of WINS ONLY - it is
-         * not a win rate and must not be read as one.
-         *
-         * It is left computing zero rather than guessed at: `stack` is the
-         * snapshot stack and cannot be differenced into an amount invested
-         * without a per-street starting stack the row does not carry. The fix
-         * is upstream - the engine emitting a per-player contribution - and
-         * inventing a number here would put a plausible wrong figure in front
-         * of an operator, which is worse than an obvious zero.
-         */
-        const inv = Number((seat as Record<string, unknown>).chips_invested ?? 0) || 0;
-        if (inv > 0) acc.bb_won -= inv / bb;
+      } else if (inv > 0) {
+        acc.bb_won -= inv / bb;
       }
 
-      // Pre-flop action analysis for VPIP / PFR / 3bet (if engine populated streets)
+      // Pre-flop action analysis for VPIP / PFR / 3bet (engine writes 'all_in' underscore)
       const preflopActions = actions.filter(
         (a) => streetOf(a) === 'preflop' && uidOf(a) === uid,
       );
@@ -187,14 +182,15 @@ export async function playerStatsRefresh(c: Context) {
       let raised = false;
       let raiseCount = 0;
       for (const a of preflopActions) {
-        const verb = (a.action as string | undefined) ?? '';
-        if (verb === 'call' || verb === 'bet' || verb === 'raise') voluntary = true;
-        if (verb === 'raise' || verb === 'bet') {
+        const verb = ((a.action as string | undefined) ?? '').toLowerCase();
+        const isAllIn = verb === 'all_in' || verb === 'all-in' || verb === 'allin';
+        if (verb === 'call' || verb === 'bet' || verb === 'raise' || isAllIn) voluntary = true;
+        if (verb === 'raise' || verb === 'bet' || isAllIn) {
           raised = true;
           raiseCount += 1;
         }
         if (verb === 'bet') acc.bets += 1;
-        if (verb === 'raise') acc.raises += 1;
+        if (verb === 'raise' || isAllIn) acc.raises += 1;
         if (verb === 'call') acc.calls += 1;
       }
       if (voluntary) acc.vpip_count += 1;

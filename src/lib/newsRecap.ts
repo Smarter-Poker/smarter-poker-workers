@@ -16,7 +16,7 @@
 import { getGrokClient, getOptionalGrokApiKey } from './grok.js';
 import { getSupabase } from './supabase.js';
 import { guardedFetch } from './newsImageMirror.js';
-import { articleText, needsAPerson, wordsOf } from './newsSummaries.js';
+import { articleText, BROWSER_UA, needsAPerson, SENTENCE_OPENERS, wordsOf } from './newsSummaries.js';
 
 export const RECAP_AUTHOR = 'Smarter.Poker';
 /** Marks a story whose recap was tried and refused, so it is never paid for twice. */
@@ -28,6 +28,8 @@ const FETCH_TIMEOUT_MS = 12_000;
 const MODEL_TIMEOUT_MS = 20_000;
 /** Longest one story can take: one fetch, then twice a draft and its fact check, all stories side by side. */
 export const RECAP_MAX_MS = FETCH_TIMEOUT_MS + 4 * MODEL_TIMEOUT_MS;
+/** Enough room for one fetch, one draft and its fact check when scraping took longer than usual. */
+export const RECAP_MIN_MS = FETCH_TIMEOUT_MS + 28_000;
 const WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 const MIN_SOURCE_WORDS = 150;
 const MAX_SOURCE_CHARS = 9_000;
@@ -54,9 +56,12 @@ export function checkRecap(recap: string, title: string, source: string): string
   if (unknown) return `number not in source as written: ${unknown}`;
   // The first recap published (2026-12-18) read "the 5300 dollar Closer" and listed names without commas.
   if (/\d\s+(?:dollars?|euros?|pounds?)\b/i.test(recap)) return 'money written out';
-  if ((recap.match(/,\s/g) ?? []).length < Math.floor(recapWords.length / 60)) return 'missing commas';
+  const minCommas = Math.max(2, Math.floor(recapWords.length / 90));
+  const proseCommas = (recap.match(/,\s/g) ?? []).length;
+  if (proseCommas < minCommas) return `missing commas: found ${proseCommas} commas followed by a space, need at least ${minCommas}`;
   const evidenceLower = evidence.toLowerCase();
-  if ((recap.match(NUMBER_WORDS) ?? []).some((w) => !evidenceLower.includes(w.toLowerCase()))) return 'number word not in source';
+  const badNumberWord = (recap.match(NUMBER_WORDS) ?? []).find((w) => !evidenceLower.includes(w.toLowerCase()));
+  if (badNumberWord) return `number word not in source: ${badNumberWord}`;
 
   // Every capitalised word that does not merely open a sentence is a name, a place or an event.
   const knownWords = new Set(words(evidence).flatMap((w) => [w.replace(/'s$/, ''), ...w.split(/[-.']/)]));
@@ -64,7 +69,7 @@ export function checkRecap(recap: string, title: string, source: string): string
   for (const m of recap.matchAll(/\p{Lu}[\p{L}']*/gu)) {
     const word = m[0].toLowerCase().replace(/'s$/, '');
     // A sentence may open with any ordinary word, but not with an unknown one that starts a name ("Dana Cole won").
-    const startsName = /^\s+\p{Lu}/u.test(recap.slice(m.index + m[0].length));
+    const startsName = /^\s+\p{Lu}/u.test(recap.slice(m.index + m[0].length)) && !SENTENCE_OPENERS.has(word);
     if (!knownWords.has(word) && (startsName || !openers.has(m.index))) return `name not in source: ${m[0]}`;
   }
 
@@ -75,7 +80,7 @@ export function checkRecap(recap: string, title: string, source: string): string
   return null;
 }
 
-async function writeRecap(title: string, source: string, rejected: string | null): Promise<string> {
+async function writeRecap(title: string, source: string, rejected: string | null, timeoutMs = MODEL_TIMEOUT_MS): Promise<string> {
   const completion = await getGrokClient().chat.completions.create({
     model: MODEL,
     messages: [
@@ -90,7 +95,8 @@ async function writeRecap(title: string, source: string, rejected: string | null
           rules: [
             'Return {"paragraphs": ["...", "...", "..."]} with three or four paragraphs, 180 to 260 words in total.',
             'Use only facts stated in the article. Copy every name and figure exactly as written there, with its currency sign and commas, such as $5,300. Leave out anything you are unsure of.',
-            'Write polished news English with normal punctuation, including commas in lists and after opening phrases.',
+            'Never write number words or ordinals (two, three, four, second, third, fourth, hundred, thousand, million, etc.) unless that exact word appears in the article; use the article\'s digits or non-numeric phrasing instead.',
+            'Write polished news English with normal punctuation, including at least four prose commas followed by a space across the recap (such as after opening phrases and in lists; commas inside numbers like $5,300 do not count as prose commas).',
             'Keep the order, timing and cause of events exactly as the article gives them.',
             'Do not add background, opinion, predictions or totals you worked out yourself.',
             'Write your own sentences in your own order. Never reuse a run of more than six words from the article.',
@@ -108,7 +114,7 @@ async function writeRecap(title: string, source: string, rejected: string | null
     temperature: 0.4,
     // Without this the model thinks for longer than MODEL_TIMEOUT_MS and the story is lost (2026-12-18).
     reasoning_effort: 'low',
-  }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
+  }, { timeout: timeoutMs, maxRetries: 0 });
   let paragraphs: unknown;
   try {
     paragraphs = (JSON.parse(completion.choices[0]?.message?.content ?? '') as { paragraphs?: unknown }).paragraphs;
@@ -124,7 +130,7 @@ async function writeRecap(title: string, source: string, rejected: string | null
  * players the article lists as "among the first bustouts" were recapped as late ones, which
  * the first recap did. An answer that cannot be read counts as a refusal.
  */
-async function unsupportedClaim(recap: string, source: string): Promise<string | null> {
+async function unsupportedClaim(recap: string, source: string, timeoutMs = MODEL_TIMEOUT_MS): Promise<string | null> {
   const completion = await getGrokClient().chat.completions.create({
     model: MODEL,
     messages: [
@@ -143,7 +149,7 @@ async function unsupportedClaim(recap: string, source: string): Promise<string |
     max_tokens: 2_000,
     temperature: 0,
     reasoning_effort: 'low',
-  }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
+  }, { timeout: timeoutMs, maxRetries: 0 });
   try {
     const { unsupported } = JSON.parse(completion.choices[0]?.message?.content ?? '') as { unsupported?: unknown };
     if (!Array.isArray(unsupported)) return 'fact check unreadable';
@@ -167,14 +173,14 @@ interface Story {
   tags: string[] | null;
 }
 
-async function fetchStory(url: string): Promise<{ status: number; html: string }> {
-  const response = await guardedFetch(url, { 'User-Agent': 'SmarterPokerNews/1.0 (+https://smarter.poker)', Accept: 'text/html' }, FETCH_TIMEOUT_MS);
+async function fetchStory(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<{ status: number; html: string }> {
+  const response = await guardedFetch(url, { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, timeoutMs);
   if (!response) return { status: 0, html: '' };
   return { status: response.status, html: response.ok ? await response.text() : '' };
 }
 
-/** Writes recaps for the newest stories that have none. */
-export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
+/** Writes recaps for the newest stories that have none, bounded by `deadline`. */
+export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_MAX_MS, maxStories = RECAPS_PER_RUN): Promise<RecapRun> {
   const run: RecapRun = { tried: 0, written: 0, skipped: [], errors: [] };
   if (!getOptionalGrokApiKey()) {
     run.errors.push('XAI_API_KEY not set');
@@ -198,7 +204,7 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
   }
   const stories = ((data ?? []) as Story[])
     .filter((s) => !s.tags?.includes(RECAP_SKIPPED_TAG))
-    .slice(0, RECAPS_PER_RUN);
+    .slice(0, Math.max(0, maxStories));
 
   run.tried = stories.length;
   await Promise.all(stories.map(async (story) => {
@@ -212,7 +218,9 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
       if (tagError) run.errors.push(`skip: ${tagError.message}`);
     };
     try {
-      const { status, html } = await fetchStory(story.source_url);
+      const remaining = () => deadline - Date.now();
+      if (remaining() < 20_000) return undefined;
+      const { status, html } = await fetchStory(story.source_url, Math.min(FETCH_TIMEOUT_MS, Math.max(4_000, remaining() - 16_000)));
       if (!html) {
         // The publisher saying no, or the story gone. Anything else may pass; the next run tries again.
         if ([401, 403, 404, 410, 451].includes(status)) return await skip(`publisher answered ${status}`);
@@ -226,8 +234,10 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
 
       let problem: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const recap = await writeRecap(story.title, source, problem);
-        problem = checkRecap(recap, story.title, source) ?? await unsupportedClaim(recap, source);
+        if (attempt > 0 && remaining() < 16_000) return undefined;
+        const callBudget = () => Math.min(MODEL_TIMEOUT_MS, Math.max(5_000, remaining() - 1_500));
+        const recap = await writeRecap(story.title, source, problem, callBudget());
+        problem = checkRecap(recap, story.title, source) ?? await unsupportedClaim(recap, source, callBudget());
         if (problem) continue;
         const { error: saveError } = await supabase
           .from('poker_news')

@@ -21,8 +21,21 @@ import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
 import { extractArticleImageUrl } from '../lib/content-engine/NewsImage.js';
 import { newsSources } from '../lib/content-engine/ClipSupply.js';
+import { topicFromHeadline, type NewsTopic } from '../lib/newsTopics.js';
+import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
+import { articlePicture } from './news-scraper.js';
 
 const SYSTEM_UUID = '00000000-0000-0000-0000-000000000001';
+const US_UNREADABLE_HOSTS = ['pokerstarsblog.com', 'pokerstars.com'];
+
+function isUsReadableUrl(raw: string): boolean {
+  try {
+    const host = new URL(raw).hostname.toLowerCase();
+    return Boolean(host) && !US_UNREADABLE_HOSTS.some((d) => host === d || host.endsWith(`.${d}`));
+  } catch {
+    return false;
+  }
+}
 
 const CONFIG = {
   NEWS_COOLDOWN_HOURS: 6,
@@ -67,7 +80,7 @@ interface Article {
   icon: string;
   priority: number;
   summary: string;
-  category: 'tournament' | 'strategy' | 'industry' | 'news';
+  category: NewsTopic;
   imageUrl: string | null;
 }
 
@@ -83,15 +96,17 @@ const rssParser = new RssParser();
 async function resolveNewsSources(): Promise<NewsSource[]> {
   const fromRegistry = await newsSources('poker');
   if (fromRegistry === null) return FALLBACK_NEWS_SOURCES;
-  return fromRegistry.map((row, idx) => {
-    const meta = SOURCE_META[row.name.toLowerCase()];
-    return {
-      name: row.name,
-      rss: row.feed_url,
-      icon: meta?.icon ?? '♠️',
-      priority: meta?.priority ?? 10 + idx,
-    };
-  });
+  return fromRegistry
+    .filter((row) => isUsReadableUrl(row.feed_url))
+    .map((row, idx) => {
+      const meta = SOURCE_META[row.name.toLowerCase()];
+      return {
+        name: row.name,
+        rss: row.feed_url,
+        icon: meta?.icon ?? '♠️',
+        priority: meta?.priority ?? 10 + idx,
+      };
+    });
 }
 
 async function fetchFeedXml(url: string): Promise<string> {
@@ -111,14 +126,6 @@ async function fetchFeedXml(url: string): Promise<string> {
   }
 }
 
-function categorizeArticle(title: string): Article['category'] {
-  const t = title.toLowerCase();
-  if (t.includes('wsop') || t.includes('wpt') || t.includes('tournament')) return 'tournament';
-  if (t.includes('strategy') || t.includes('how to') || t.includes('tips')) return 'strategy';
-  if (t.includes('poker room') || t.includes('casino') || t.includes('online')) return 'industry';
-  return 'news';
-}
-
 async function fetchLatestNews(): Promise<FetchNewsResult> {
   const sources = await resolveNewsSources();
   const all: Article[] = [];
@@ -132,7 +139,7 @@ async function fetchLatestNews(): Promise<FetchNewsResult> {
       feedsSucceeded++;
       const items = (feed.items || []).slice(0, 5);
       for (const item of items) {
-        if (!item.title || !item.link) continue;
+        if (!item.title || !item.link || !isUsReadableUrl(item.link)) continue;
         const raw = item as unknown as Record<string, unknown>;
         const imageUrl = extractArticleImageUrl(raw);
         const summary = ((item.contentSnippet || item.content || '') as string).slice(
@@ -149,7 +156,7 @@ async function fetchLatestNews(): Promise<FetchNewsResult> {
           icon: source.icon,
           priority: source.priority,
           summary,
-          category: categorizeArticle(item.title),
+          category: topicFromHeadline(item.title),
           imageUrl,
         });
       }
@@ -212,18 +219,39 @@ async function saveToNewsArchive(article: Article): Promise<ArchiveResult | null
 
   if (existing) return { id: (existing as { id: string }).id, existed: true };
 
+  // Mirror the picture before saving so neither poker_news nor social_posts
+  // depends on the publisher's CDN.
+  let referer: string | undefined;
+  try {
+    referer = `${new URL(article.link).origin}/`;
+  } catch {
+    referer = undefined;
+  }
+  const candidateImage = article.imageUrl || (await articlePicture(article.link).catch(() => null));
+  if (candidateImage && !isMirroredNewsImage(candidateImage)) {
+    const mirrored = await mirrorNewsImage(candidateImage, referer ? { referer } : {}).catch(() => null);
+    article.imageUrl = mirrored ?? candidateImage;
+  } else {
+    article.imageUrl = candidateImage;
+  }
+
   const { data: newsRecord, error } = await supabase
     .from('poker_news')
     .insert({
       title: article.title,
-      summary: article.summary,
-      excerpt: article.summary.slice(0, 150),
+      // Leave summary null so summariseRecentStories writes our own original
+      // summary, measures read_time, and tags the names in the story.
+      summary: null,
+      excerpt: article.title.slice(0, 150),
       source_name: article.source,
       source_url: article.link,
       source_icon: article.icon,
       image_url: article.imageUrl,
       category: article.category,
-      tags: [article.category, article.source.toLowerCase()],
+      // Null until measured; never let Postgres invent its default of 3.
+      read_time: null,
+      // Reserved for people/tours/markers only — never topic or source slugs.
+      tags: [],
       published_at: article.pubDate.toISOString(),
       // Explicit — the 6h cooldown check reads scraped_at and must not depend
       // on a column default being present.
