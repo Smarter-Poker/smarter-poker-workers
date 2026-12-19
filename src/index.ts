@@ -91,6 +91,7 @@ import { rakebackPeriodSettle } from './routes/rakeback-period-settle.js';
 import { antiCheatMultiAccount } from './routes/anti-cheat-multi-account.js';
 import { antiCheatBotTiming } from './routes/anti-cheat-bot-timing.js';
 import { antiCheatChipDump } from './routes/anti-cheat-chip-dump.js';
+import { antiCheatTriageDigest } from './routes/anti-cheat-triage-digest.js';
 
 // ─── App ────────────────────────────────────────────────────────────────────
 const app = new Hono();
@@ -366,6 +367,8 @@ app.get('/cron/anti-cheat-bot-timing', antiCheatBotTiming);
 app.post('/cron/anti-cheat-bot-timing', antiCheatBotTiming);
 app.get('/cron/anti-cheat-chip-dump', antiCheatChipDump);
 app.post('/cron/anti-cheat-chip-dump', antiCheatChipDump);
+app.get('/cron/anti-cheat-triage-digest', antiCheatTriageDigest);
+app.post('/cron/anti-cheat-triage-digest', antiCheatTriageDigest);
 
 // ─── Error boundary ─────────────────────────────────────────────────────────
 app.onError((err, c) => {

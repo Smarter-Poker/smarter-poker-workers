@@ -47,11 +47,17 @@ vi.mock('../lib/newsImageMirror.js', () => ({
 }));
 
 import {
+  DEADLINE_MS,
+  DEADLINE_RESERVE_MS,
   extractArticleTitle,
   mirrorArticleImage,
+  MOBILE_EXTRA_TIMEOUT_MS,
   healPokerOrgHeadlines,
   legacySlugTitle,
+  PER_SOURCE_BUDGET_MS,
   scrapePokerOrg,
+  SOURCE_CONCURRENCY,
+  SOURCE_FETCH_TIMEOUT_MS,
 } from './news-scraper.js';
 
 const pokerOrg = {
@@ -255,5 +261,19 @@ describe('news sources', () => {
     expect(route).not.toMatch(/https:\/\/www\.pokerstars/);
     expect(route).toMatch(/checkNewsStoriesAsReader\(\)/);
     expect(route).toMatch(/writeNewsRecaps\(/);
+  });
+
+  it('pins 35s route deadline, <=8s per-source fetch timeout, and bounded concurrent source pool', () => {
+    expect(DEADLINE_MS).toBe(35_000);
+    expect(DEADLINE_RESERVE_MS).toBeGreaterThanOrEqual(2_000);
+    expect(SOURCE_FETCH_TIMEOUT_MS).toBeLessThanOrEqual(8_000);
+    expect(SOURCE_FETCH_TIMEOUT_MS + MOBILE_EXTRA_TIMEOUT_MS).toBeLessThanOrEqual(8_000);
+    expect(SOURCE_CONCURRENCY).toBeGreaterThanOrEqual(2);
+    expect(SOURCE_CONCURRENCY).toBeLessThanOrEqual(6);
+    expect(PER_SOURCE_BUDGET_MS).toBeLessThan(DEADLINE_MS);
+
+    const route = readFileSync(new URL('./news-scraper.ts', import.meta.url), 'utf8');
+    expect(route).toContain('inPool(\n      NEWS_SOURCES,\n      SOURCE_CONCURRENCY,');
+    expect(route).toContain('timeout: SOURCE_FETCH_TIMEOUT_MS');
   });
 });

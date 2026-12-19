@@ -27,7 +27,14 @@ vi.mock('../lib/content-engine/HumanVoiceEngine.js', async (importOriginal) => (
   seedHorseMemory: () => undefined,
 }));
 
-import { withDeadline, horsesSocialAll } from './horses-social-all.js';
+import {
+  DEADLINE_MS,
+  DEADLINE_RESERVE_MS,
+  HOURLY_BATCH_CAPS,
+  STEP_BUDGET_MS,
+  withDeadline,
+  horsesSocialAll,
+} from './horses-social-all.js';
 import {
   abortableSleep,
   commentOnPosts,
@@ -232,12 +239,31 @@ describe('social engines honor AbortSignal and exit immediately without backgrou
     const res = await app.request('/cron/horses-social-all');
     const body = (await res.json()) as Record<string, unknown>;
     expect(res.status).toBe(200);
-    expect(body).toMatchObject({ success: true, skipped: [] });
+    expect(body).toMatchObject({
+      success: true,
+      skipped: [],
+      deadline_ms: DEADLINE_MS,
+      budget_hit: false,
+    });
+    expect(typeof body.duration_ms).toBe('number');
     expect(body.step_ms).toHaveProperty('likes');
     expect(body.step_ms).toHaveProperty('comments');
     expect(body.step_ms).toHaveProperty('replies');
     expect(body.step_ms).toHaveProperty('reactions');
     expect(body.step_ms).toHaveProperty('DMs');
+  });
+
+  it('pins <=40s route wall-clock budget, reserve, per-step ceilings, and bounded hourly batch caps', () => {
+    expect(DEADLINE_MS).toBeLessThanOrEqual(40_000);
+    expect(DEADLINE_RESERVE_MS).toBeGreaterThanOrEqual(2_000);
+    expect(DEADLINE_MS - DEADLINE_RESERVE_MS).toBeLessThan(40_000);
+    for (const stepMs of Object.values(STEP_BUDGET_MS)) {
+      expect(stepMs).toBeLessThanOrEqual(20_000);
+    }
+    expect(HOURLY_BATCH_CAPS.likes).toBeLessThanOrEqual(25);
+    expect(HOURLY_BATCH_CAPS.comments).toBeLessThanOrEqual(12);
+    expect(HOURLY_BATCH_CAPS.replies).toBeLessThanOrEqual(10);
+    expect(HOURLY_BATCH_CAPS.reactions).toBeLessThanOrEqual(15);
   });
 
   it('processDirectMessages exits mid-thinkDelay when AbortSignal fires without sending a DM', async () => {

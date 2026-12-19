@@ -63,7 +63,21 @@ vi.mock('../lib/newsReaderCheck.js', () => ({
   reportReaderCheck: async () => { reader.reported += 1; },
 }));
 
-import { copyNewsBacklog, collectOwnUrls, MAGAZINE_PLATE_URL, probeImage, replaceStrings, runImageHealthSweep } from './image-health-sweep.js';
+import {
+  copyNewsBacklog,
+  collectOwnUrls,
+  DEADLINE_MS,
+  DEADLINE_RESERVE_MS,
+  imageHealthSweep,
+  MAGAZINE_PLATE_URL,
+  PER_RUN_BACKLOG_BATCH,
+  PER_RUN_NEWS_BATCH,
+  PROBE_TIMEOUT_MS,
+  probeImage,
+  replaceStrings,
+  runImageHealthSweep,
+  selectRotatingSlice,
+} from './image-health-sweep.js';
 import { isMirroredNewsImage } from '../lib/newsImageMirror.js';
 
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...new Array(200).fill(7)]);
@@ -257,5 +271,45 @@ describe('image sweep source contract', () => {
     // a malformed address or a missing copy of ours earns a placeholder.
     expect(src).toMatch(/response\.status === 404 \|\| response\.status === 410/);
     expect(src).not.toMatch(/status === 403[^\n]*'dead'/);
+  });
+
+  it('pins <=25s wall-clock budget, <=4s per-URL probe timeout, rotating batch slices, and budget_hit receipt', async () => {
+    expect(DEADLINE_MS).toBeLessThanOrEqual(25_000);
+    expect(DEADLINE_RESERVE_MS).toBeGreaterThanOrEqual(2_000);
+    expect(PROBE_TIMEOUT_MS).toBeLessThanOrEqual(4_000);
+    expect(PER_RUN_NEWS_BATCH).toBeLessThanOrEqual(60);
+    expect(PER_RUN_BACKLOG_BATCH).toBeLessThanOrEqual(60);
+
+    // Deterministic rotating slice visits every item across consecutive slots.
+    const hundred = Array.from({ length: 95 }, (_, idx) => `img-${idx}`);
+    const visited = new Set<string>();
+    for (let slot = 0; slot < 3; slot++) {
+      const slice = selectRotatingSlice(hundred, 40, slot);
+      expect(slice.length).toBeLessThanOrEqual(40);
+      for (const id of slice) visited.add(id);
+    }
+    expect(visited.size).toBe(95);
+    expect(selectRotatingSlice(hundred, 40, 3)).toEqual(selectRotatingSlice(hundred, 40, 0));
+
+    // Route response reports checked_count, budget_hit, duration_ms, and deadline_ms.
+    let captured: Record<string, unknown> = {};
+    await imageHealthSweep({
+      json: (body: Record<string, unknown>) => {
+        captured = body;
+        return body;
+      },
+    } as never);
+    expect(captured).toMatchObject({
+      success: true,
+      budget_hit: false,
+      deadline_ms: DEADLINE_MS,
+    });
+    expect(Number(captured.checked_count)).toBeGreaterThan(0);
+    expect(typeof captured.duration_ms).toBe('number');
+
+    // Tight/expired budget marks budget_hit: true without throwing.
+    const tightReport = await runImageHealthSweep(0, 0);
+    expect(tightReport.budget_hit).toBe(true);
+    expect(tightReport.stoppedEarly).toBe(true);
   });
 });
