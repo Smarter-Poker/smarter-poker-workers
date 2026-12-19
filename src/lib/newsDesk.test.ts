@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { inPool } from './workPool.js';
 import { topicFromHeadline } from './newsTopics.js';
+import { topicChanges } from './newsTopicSort.js';
 import { QUIET_LIMIT_HOURS, quietSources } from './newsQuietSources.js';
 import { isRemovedNewsImage } from './newsImageMirror.js';
 import { articleText, measuredMinutes, needsAPerson, summaryProblem, writeSummary } from './newsSummaries.js';
@@ -49,8 +50,29 @@ describe('topicFromHeadline', () => {
     ["Was Jeremy Becker's Tournament-Ending Hero Call GTO Approved?", 'strategy'],
     ['WPT Global Celebrates AoF Launch with a 100% Rakeback Week', 'online'],
     ["London's Iconic Trocadero Set to Open New Casino and Entertainment Venue", 'industry'],
+    ['Event #24: $300 Progressive Bounty NLH (Running Aces Casino)', 'tournament'],
+    ['Nick Schulman Seizes Eighth WSOP Bracelet With H.O.R.S.E. Victory', 'results'],
+    ['Benjamin Rolle Wins WSOP Online Millionaire Maker For $1.4 Million', 'results'],
+    ['Your best chance to win a WSOP Circuit ring may be just ahead at Council Bluffs', 'tournament'],
+    ['Last Chance: Claim Cash & Tickets in the FanDuel Summer Sendoff Freeroll Series!', 'online'],
+    ['City Of Springfield Sues MGM Casino', 'legal'],
     ["'Incredibly overwhelming' - Garrett Adelstein breaks down epic new J-4 video", 'news'],
   ])('%s is %s', (title, topic) => expect(topicFromHeadline(title)).toBe(topic));
+});
+
+describe('topicChanges', () => {
+  it('moves only stories whose label is wrong, and nothing on a second pass', () => {
+    const rows = [
+      { id: '1', title: 'Alex Foxen Wins WSOP Paradise Super Main Event', category: 'news', source_name: 'PokerNews' },
+      { id: '2', title: 'City Of Springfield Sues MGM Casino', category: 'legal', source_name: 'CardPlayer' },
+      { id: '3', title: 'A Quiet Week', category: 'industry', source_name: 'Pokerfuse' },
+      { id: '4', title: 'A Quiet Week', category: 'tournament', source_name: 'MSPT' },
+    ];
+    const changes = topicChanges(rows);
+    expect([...changes]).toEqual([['results', ['1']]]);
+    const after = rows.map((r) => ({ ...r, category: [...changes].find(([, ids]) => ids.includes(r.id))?.[0] ?? r.category }));
+    expect(topicChanges(after).size).toBe(0);
+  });
 });
 
 describe('quietSources', () => {
@@ -127,6 +149,7 @@ describe('the news desk stays wired in', () => {
   it('runs summaries, the quiet check and alerts on every turn', () => {
     expect(scraper).toContain('summariseRecentStories(');
     expect(scraper).toContain('checkQuietSources()');
+    expect(scraper).toContain('sortStoriesByTopic()');
     expect(scraper).toContain('sendNewsAlerts()');
   });
   it('watches every source it scrapes', () => {
