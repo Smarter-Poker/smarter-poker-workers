@@ -16,7 +16,7 @@
 import { getGrokClient, getOptionalGrokApiKey } from './grok.js';
 import { getSupabase } from './supabase.js';
 import { guardedFetch } from './newsImageMirror.js';
-import { articleText, needsAPerson, wordsOf } from './newsSummaries.js';
+import { articleText, BROWSER_UA, needsAPerson, SENTENCE_OPENERS, wordsOf } from './newsSummaries.js';
 
 export const RECAP_AUTHOR = 'Smarter.Poker';
 /** Marks a story whose recap was tried and refused, so it is never paid for twice. */
@@ -56,9 +56,12 @@ export function checkRecap(recap: string, title: string, source: string): string
   if (unknown) return `number not in source as written: ${unknown}`;
   // The first recap published (2026-12-18) read "the 5300 dollar Closer" and listed names without commas.
   if (/\d\s+(?:dollars?|euros?|pounds?)\b/i.test(recap)) return 'money written out';
-  if ((recap.match(/,\s/g) ?? []).length < Math.floor(recapWords.length / 60)) return 'missing commas';
+  const minCommas = Math.max(2, Math.floor(recapWords.length / 90));
+  const proseCommas = (recap.match(/,\s/g) ?? []).length;
+  if (proseCommas < minCommas) return `missing commas: found ${proseCommas} commas followed by a space, need at least ${minCommas}`;
   const evidenceLower = evidence.toLowerCase();
-  if ((recap.match(NUMBER_WORDS) ?? []).some((w) => !evidenceLower.includes(w.toLowerCase()))) return 'number word not in source';
+  const badNumberWord = (recap.match(NUMBER_WORDS) ?? []).find((w) => !evidenceLower.includes(w.toLowerCase()));
+  if (badNumberWord) return `number word not in source: ${badNumberWord}`;
 
   // Every capitalised word that does not merely open a sentence is a name, a place or an event.
   const knownWords = new Set(words(evidence).flatMap((w) => [w.replace(/'s$/, ''), ...w.split(/[-.']/)]));
@@ -66,7 +69,7 @@ export function checkRecap(recap: string, title: string, source: string): string
   for (const m of recap.matchAll(/\p{Lu}[\p{L}']*/gu)) {
     const word = m[0].toLowerCase().replace(/'s$/, '');
     // A sentence may open with any ordinary word, but not with an unknown one that starts a name ("Dana Cole won").
-    const startsName = /^\s+\p{Lu}/u.test(recap.slice(m.index + m[0].length));
+    const startsName = /^\s+\p{Lu}/u.test(recap.slice(m.index + m[0].length)) && !SENTENCE_OPENERS.has(word);
     if (!knownWords.has(word) && (startsName || !openers.has(m.index))) return `name not in source: ${m[0]}`;
   }
 
@@ -92,7 +95,8 @@ async function writeRecap(title: string, source: string, rejected: string | null
           rules: [
             'Return {"paragraphs": ["...", "...", "..."]} with three or four paragraphs, 180 to 260 words in total.',
             'Use only facts stated in the article. Copy every name and figure exactly as written there, with its currency sign and commas, such as $5,300. Leave out anything you are unsure of.',
-            'Write polished news English with normal punctuation, including commas in lists and after opening phrases.',
+            'Never write number words or ordinals (two, three, four, second, third, fourth, hundred, thousand, million, etc.) unless that exact word appears in the article; use the article\'s digits or non-numeric phrasing instead.',
+            'Write polished news English with normal punctuation, including at least four prose commas followed by a space across the recap (such as after opening phrases and in lists; commas inside numbers like $5,300 do not count as prose commas).',
             'Keep the order, timing and cause of events exactly as the article gives them.',
             'Do not add background, opinion, predictions or totals you worked out yourself.',
             'Write your own sentences in your own order. Never reuse a run of more than six words from the article.',
@@ -170,13 +174,13 @@ interface Story {
 }
 
 async function fetchStory(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<{ status: number; html: string }> {
-  const response = await guardedFetch(url, { 'User-Agent': 'SmarterPokerNews/1.0 (+https://smarter.poker)', Accept: 'text/html' }, timeoutMs);
+  const response = await guardedFetch(url, { 'User-Agent': BROWSER_UA, Accept: 'text/html' }, timeoutMs);
   if (!response) return { status: 0, html: '' };
   return { status: response.status, html: response.ok ? await response.text() : '' };
 }
 
 /** Writes recaps for the newest stories that have none, bounded by `deadline`. */
-export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_MAX_MS): Promise<RecapRun> {
+export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_MAX_MS, maxStories = RECAPS_PER_RUN): Promise<RecapRun> {
   const run: RecapRun = { tried: 0, written: 0, skipped: [], errors: [] };
   if (!getOptionalGrokApiKey()) {
     run.errors.push('XAI_API_KEY not set');
@@ -200,7 +204,7 @@ export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_M
   }
   const stories = ((data ?? []) as Story[])
     .filter((s) => !s.tags?.includes(RECAP_SKIPPED_TAG))
-    .slice(0, RECAPS_PER_RUN);
+    .slice(0, Math.max(0, maxStories));
 
   run.tried = stories.length;
   await Promise.all(stories.map(async (story) => {

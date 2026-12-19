@@ -51,7 +51,7 @@ import { topicFromHeadline } from '../lib/newsTopics.js';
 import { sortStoriesByTopic } from '../lib/newsTopicSort.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
-import { RECAP_MIN_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
+import { RECAP_MIN_MS, RECAPS_PER_RUN, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
 import { checkNewsStoriesAsReader, reportAlertDelivery, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
 
 const CONFIG = {
@@ -1453,7 +1453,29 @@ export async function newsScraper(c: Context) {
     results.summaries = summaries;
     results.relabelled = relabelled;
     results.quietSources = quiet;
-    results.recaps = recaps;
+    let finalRecaps = recaps;
+    if (
+      (!finalRecaps || finalRecaps.tried < RECAPS_PER_RUN)
+      && (summaries?.written ?? 0) > 0
+      && Date.now() - startedAt + RECAP_MIN_MS < JOB_LIMIT_MS
+    ) {
+      const extra = await writeNewsRecaps(
+        Date.now(),
+        startedAt + JOB_LIMIT_MS,
+        RECAPS_PER_RUN - (finalRecaps?.tried ?? 0),
+      ).catch(failed('recaps'));
+      if (extra) {
+        finalRecaps = finalRecaps
+          ? {
+              tried: finalRecaps.tried + extra.tried,
+              written: finalRecaps.written + extra.written,
+              skipped: [...finalRecaps.skipped, ...extra.skipped],
+              errors: [...finalRecaps.errors, ...extra.errors],
+            }
+          : extra;
+      }
+    }
+    results.recaps = finalRecaps;
     results.storyCheck = storyCheck;
 
     return c.json({

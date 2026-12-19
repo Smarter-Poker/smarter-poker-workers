@@ -105,8 +105,10 @@ describe('summaryProblem', () => {
   it('passes our own words with the article\'s figures', () => expect(summaryProblem(good, ARTICLE, 'Foxen Wins')).toBeNull());
   it('refuses an invented figure', () => expect(summaryProblem(good.replace('1,204', '1,304'), ARTICLE, 'Foxen Wins')).toMatch(/number not in the article: 1304/));
   it('refuses the publisher\'s own sentence', () => expect(summaryProblem(`The field of 1,204 players had been cut to seven over five days of play. ${good}`, ARTICLE, 't')).toBe('copied wording'));
-  it('refuses a misspelled name and unreadable money', () => {
+  it('refuses a misspelled name, an invented name at sentence start, and unreadable money', () => {
     expect(summaryProblem(good.replace('beat Eychenne', 'beat Eychene'), ARTICLE, 'Foxen Wins')).toBe('name not in the article: Eychene');
+    expect(summaryProblem(good.replace('Foxen beat', 'Dana Foxen beat'), ARTICLE, 'Foxen Wins')).toBe('name not in the article: Dana');
+    expect(summaryProblem(good.replace('Foxen beat', 'Despite Alex Foxen beating'), ARTICLE, 'Foxen Wins')).toBeNull();
     expect(summaryProblem(good.replace('$8,000,000', '8000000 dollars'), ARTICLE, 'Foxen Wins')).toMatch(/money/);
     expect(summaryProblem(good.replace("beat Eychenne", "beat Eychenne's stack"), ARTICLE, 'Foxen Wins')).toBeNull();
   });
