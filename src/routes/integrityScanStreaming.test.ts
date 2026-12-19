@@ -522,6 +522,7 @@ describe('bot-timing verifies its scan receipt and fails loudly on a blind scan'
   };
 
   it('reports hands_scanned, decisions_sampled, and users_scanned when zero bots are flagged', async () => {
+    expect(BOT_TIMING_MAX_HANDS).toBeLessThanOrEqual(5_000);
     const { body, status } = await go(baseRun);
     expect(status).toBeUndefined();
     expect(body).toMatchObject({

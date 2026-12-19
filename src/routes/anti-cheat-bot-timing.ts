@@ -39,9 +39,9 @@ import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
 
 const LOOKBACK_DAYS = 7;
 const FLAG_DEDUPE_HOURS = 24;
-export const MAX_SCAN_HANDS = 20_000;
+export const MAX_SCAN_HANDS = 5_000;
 export const DEADLINE_MS = 90_000;
-/** Above Postgres detect_bot_timing_v2 statement_timeout ('25s') so Postgres answers first. */
+/** Above Postgres detect_bot_timing_v2 statement_timeout ('10s') so Postgres answers first. */
 export const RPC_DEADLINE_MS = 35_000;
 export const FLAG_BATCH_SIZE = 100;
 
