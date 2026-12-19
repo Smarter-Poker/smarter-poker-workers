@@ -65,9 +65,12 @@ async function sendSocialPush(targetId, horseIds, title, message, urlString) {
     const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://smarter.poker';
     const finalUrl = urlString.startsWith('http') ? urlString : `${baseUrl}${urlString}`;
 
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3_000);
     try {
         await fetch(`${baseUrl}/api/notifications/send`, {
             method: 'POST',
+            signal: ctrl.signal,
             headers: {
                 'Content-Type': 'application/json',
                 'Authorization': `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}`
@@ -82,6 +85,8 @@ async function sendSocialPush(targetId, horseIds, title, message, urlString) {
         });
     } catch (e) {
         console.warn('Failed to send social interaction push:', e.message);
+    } finally {
+        clearTimeout(timer);
     }
 }
 
@@ -1252,11 +1257,17 @@ export async function replyToComments(
     }
 
     let replied = 0;
+    let attempts = 0;
+    const maxAttempts = Math.max(maxReplies * 4, 40);
     const reasons: Record<string, number> = {};
 
     for (const horse of activeHorses) {
         if (signal?.aborted) {
             bump(skips, 'deadline');
+            break;
+        }
+        if (attempts >= maxAttempts) {
+            bump(skips, 'attempt_cap');
             break;
         }
         // D2: the switch is re-read before every horse.
@@ -1279,6 +1290,7 @@ export async function replyToComments(
             if (decision.skipped && decision.skipped !== 'no_incoming') bump(skips, decision.skipped);
         }
         if (!decided || !decided.decision.target) continue;
+        attempts++;
 
         const target = decided.decision.target;
         const reason = decided.decision.reason!;
@@ -1585,16 +1597,23 @@ export async function reactToComments(
     if (!recentComments.length) return { reacted: 0, skip_reasons: skips };
 
     let reacted = 0;
+    let attempts = 0;
+    const maxAttempts = Math.max(maxReactions * 4, 40);
 
     for (const horse of activeHorses) {
         if (signal?.aborted) {
             bump(skips, 'deadline');
             break;
         }
+        if (attempts >= maxAttempts) {
+            bump(skips, 'attempt_cap');
+            break;
+        }
         if (Math.random() > 0.3) continue; // 30% chance to react
 
         const eligibleComments = recentComments.filter(c => c.author_id !== horse.profile_id);
         if (eligibleComments.length === 0) continue;
+        attempts++;
 
         const comment = eligibleComments[Math.floor(Math.random() * eligibleComments.length)];
 
