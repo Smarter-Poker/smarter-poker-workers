@@ -150,7 +150,30 @@ describe('the news desk stays wired in', () => {
     expect(scraper).toContain('summariseRecentStories(');
     expect(scraper).toContain('checkQuietSources()');
     expect(scraper).toContain('sortStoriesByTopic()');
-    expect(scraper).toContain('sendNewsAlerts()');
+    expect(scraper).toContain('sendNewsAlerts(results.totalSaved === 0)');
+    expect(scraper).toContain('reportAlertDelivery(problem)');
+  });
+  it('tells the site about stories with an identity the site can check', async () => {
+    const { sendNewsAlerts } = await import('../routes/news-scraper.js');
+    const seen: Array<[string, RequestInit]> = [];
+    let status = 200;
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      seen.push([url, init]);
+      return new Response(JSON.stringify(status === 200 ? { pushed: 2, recipients: 5 } : { error: 'Unauthorized' }), { status });
+    });
+    vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service-identity');
+    vi.stubEnv('CRON_SECRET', 'this-machine-only');
+    try {
+      expect(await sendNewsAlerts(false)).toBe('2 sent to 5');
+      expect(await sendNewsAlerts(true)).toBe('ready for 5');
+      expect(seen.map(([url]) => url.includes('dryRun=1'))).toEqual([false, true]);
+      expect(seen.every(([, init]) => (init.headers as Record<string, string>).Authorization === 'Bearer service-identity')).toBe(true);
+      status = 401;
+      await expect(sendNewsAlerts(true)).rejects.toThrow('HTTP 401 Unauthorized');
+    } finally {
+      vi.unstubAllGlobals();
+      vi.unstubAllEnvs();
+    }
   });
   it('watches every source it scrapes', () => {
     const names = [...scraper.slice(scraper.indexOf('const NEWS_SOURCES'), scraper.indexOf('KEYWORD_IMAGES')).matchAll(/name: '([^']+)'/g)].map((m) => m[1]);
