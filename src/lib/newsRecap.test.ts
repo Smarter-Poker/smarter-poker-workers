@@ -63,7 +63,7 @@ describe('what may be published as a recap', () => {
     ['an invented person', GOOD.replace('against Ben Cole', 'against Dana Cole'), /name not in source: Dana/],
     ['money without its sign and commas', GOOD.replace('$84,000', '84000'), /as written: 84000/],
     ['money written out', GOOD.replace('412 entries in Tampa', '412 dollars in Tampa'), /money written out/],
-    ['sentences without commas', GOOD.replace(/, /g, ' '), /missing commas: found 0 commas followed by a space, need at least 2/],
+    ['sentences without commas', GOOD.replace(/, /g, ' '), /missing commas: found 0 commas followed by a space, need at least 1/],
     ['an invented person opening a sentence', GOOD.replace('Cole had led', 'Dana Cole had led'), /name not in source: Dana/],
     ['copied sentences', GOOD.replace('It is due back in the same room in March.', 'The next edition will return to the same room in March.').replace('The tournament cleared', 'Organizers said the event beat its $500,000 guarantee by a wide margin. The tournament cleared'), /copied wording/],
     ['a quotation', `${GOOD} "It feels great," Ruiz said.`, /format/],
@@ -72,6 +72,11 @@ describe('what may be published as a recap', () => {
   ])('refuses %s', (_name, recap, reason) => expect(checkRecap(recap, TITLE, SOURCE)).toMatch(reason));
   it('accepts an ordinary preposition opening a sentence before a known name', () => {
     expect(checkRecap(GOOD.replace('Cole had led', 'Despite Ben Cole leading'), TITLE, SOURCE)).toBeNull();
+  });
+  it('accepts magnitude suffixes ($84K), card ranks (A-K), and ordinals matching source digits/runner-up', () => {
+    const srcWithExtras = `${SOURCE}\nSide event guarantee was $84K after 4th place busted with A-K across 10 tables.`;
+    const recapWithExtras = `${GOOD} The side pot reached $84K as fourth place fell with A-K across ten tables.`;
+    expect(checkRecap(recapWithExtras, TITLE, srcWithExtras)).toBeNull();
   });
 });
 

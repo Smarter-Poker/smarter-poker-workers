@@ -148,7 +148,7 @@ export function isOwnStorageUrl(url: string | null | undefined): boolean {
  */
 export async function mirrorNewsImage(
   imageUrl: string | null | undefined,
-  options: { referer?: string } = {},
+  options: { referer?: string; timeoutMs?: number } = {},
 ): Promise<string | null> {
   if (!imageUrl || isMirroredNewsImage(imageUrl)) return imageUrl || null;
   const absolute = imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl;
@@ -160,13 +160,17 @@ export async function mirrorNewsImage(
   const path = mirrorPathStem(absolute);
   const bucket = supabase.storage.from(NEWS_MIRROR_BUCKET);
   const publicUrl = bucket.getPublicUrl(path).data.publicUrl;
-  if (await ownObjectExists(publicUrl)) return publicUrl;
+  if (await ownObjectExists(publicUrl, options.timeoutMs)) return publicUrl;
 
-  const response = await guardedFetch(absolute, {
-    'User-Agent': BROWSER_UA,
-    Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-    ...(options.referer ? { Referer: options.referer } : {}),
-  });
+  const response = await guardedFetch(
+    absolute,
+    {
+      'User-Agent': BROWSER_UA,
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+      ...(options.referer ? { Referer: options.referer } : {}),
+    },
+    options.timeoutMs ?? FETCH_TIMEOUT_MS,
+  );
   if (!response || !response.ok) {
     await response?.body?.cancel().catch(() => undefined);
     return null;
@@ -198,10 +202,10 @@ export async function mirrorNewsImage(
 }
 
 /** True when a public object on our own storage answers 200. */
-export async function ownObjectExists(publicUrl: string): Promise<boolean> {
+export async function ownObjectExists(publicUrl: string, timeoutMs = 4_000): Promise<boolean> {
   if (!isOwnStorageUrl(publicUrl)) return false;
   try {
-    const response = await fetch(publicUrl, { method: 'HEAD', signal: AbortSignal.timeout(6_000) });
+    const response = await fetch(publicUrl, { method: 'HEAD', signal: AbortSignal.timeout(timeoutMs) });
     return response.ok;
   } catch {
     return false;
@@ -212,8 +216,8 @@ export async function ownObjectExists(publicUrl: string): Promise<boolean> {
  * What a link answers: 'ok', 'dead' (404 or 410, the page is gone), or
  * 'unknown' (blocked, slow or failing, which proves nothing).
  */
-export async function probeLink(url: string): Promise<'ok' | 'dead' | 'unknown'> {
-  const response = await guardedFetch(url, { 'User-Agent': BROWSER_UA, Accept: '*/*' }, 8_000);
+export async function probeLink(url: string, timeoutMs = 4_000): Promise<'ok' | 'dead' | 'unknown'> {
+  const response = await guardedFetch(url, { 'User-Agent': BROWSER_UA, Accept: '*/*' }, timeoutMs);
   if (!response) return 'unknown';
   await response.body?.cancel().catch(() => undefined);
   if (response.status === 404 || response.status === 410) return 'dead';

@@ -51,19 +51,31 @@ import { topicFromHeadline } from '../lib/newsTopics.js';
 import { sortStoriesByTopic } from '../lib/newsTopicSort.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
+import { inPool } from '../lib/workPool.js';
+import { DeadlineExceededError, withDeadline } from '../lib/withDeadline.js';
 import { RECAP_MIN_MS, RECAPS_PER_RUN, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
 import { checkNewsStoriesAsReader, reportAlertDelivery, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
+
+export const DEADLINE_MS = 35_000;
+export const DEADLINE_RESERVE_MS = 3_000;
+export const SOURCE_CONCURRENCY = 4;
+/** Strict per-source HTTP fetch ceiling (<= 8,000 ms). */
+export const SOURCE_FETCH_TIMEOUT_MS = 6_000;
+export const MOBILE_EXTRA_TIMEOUT_MS = 1_500;
+export const PER_SOURCE_BUDGET_MS = 14_000;
+export const SOURCE_PHASE_BUDGET_MS = 20_000;
 
 const CONFIG = {
   MAX_ARTICLES_PER_SOURCE: 5,
   RETENTION_DAYS: 3,
-  REQUEST_TIMEOUT: 12000,
-  IMAGE_PROXY_TIMEOUT: 5000,
+  REQUEST_TIMEOUT: SOURCE_FETCH_TIMEOUT_MS,
+  IMAGE_PROXY_TIMEOUT: 3500,
 } as const;
 
 export const NEWS_POSTER_UUID = '2d1cd6c3-5700-4af9-a271-d4863fdab20d';
 
 const rssParser = new RssParser({
+  timeout: SOURCE_FETCH_TIMEOUT_MS,
   customFields: {
     item: ['media:content', 'media:thumbnail', 'content:encoded', 'enclosure'],
   },
@@ -244,7 +256,7 @@ async function fetchWithMobileUA(url: string): Promise<string | null> {
   return fetchWithUA(
     url,
     'Mozilla/5.0 (iPhone; CPU iPhone OS 17_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Mobile/15E148 Safari/604.1',
-    5000,
+    MOBILE_EXTRA_TIMEOUT_MS,
   );
 }
 
@@ -320,9 +332,10 @@ async function fetchOgImageViaGoogleCache(url: string): Promise<string | null> {
 
 async function fastFailImageProxy(url: string | null | undefined): Promise<string | null> {
   if (!url) return null;
-  const timeoutPromise = new Promise<null>((resolve) =>
-    setTimeout(() => resolve(null), CONFIG.IMAGE_PROXY_TIMEOUT),
-  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), CONFIG.IMAGE_PROXY_TIMEOUT);
+  });
 
   const runProxy = async (proxyFn: (u: string) => Promise<string | null>): Promise<string> => {
     const res = await proxyFn(url);
@@ -336,7 +349,11 @@ async function fastFailImageProxy(url: string | null | undefined): Promise<strin
     runProxy(fetchOgImageViaGoogleCache),
   ]).catch(() => null);
 
-  return Promise.race([proxyRace, timeoutPromise]);
+  try {
+    return await Promise.race([proxyRace, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function extractCardPlayerImage(articleUrl: string | null | undefined): Promise<string | null> {
@@ -649,48 +666,55 @@ function extractRssImage(item: Record<string, unknown>): string | null {
 
 // ── Per-source scrapers ────────────────────────────────────────────────────
 async function scrapeRSS(source: NewsSource): Promise<Article[]> {
-  const articles: Article[] = [];
   try {
-    const feed = await rssParser.parseURL(source.url);
+    const feed = await withDeadline(
+      rssParser.parseURL(source.url),
+      SOURCE_FETCH_TIMEOUT_MS,
+      `${source.name} RSS`,
+    );
     const items = (feed.items ?? []).slice(0, CONFIG.MAX_ARTICLES_PER_SOURCE);
-    for (const item of items) {
-      const title = cleanText(item.title);
-      if (!title || title.length < 10) continue;
+    const resolved = await Promise.all(
+      items.map(async (item): Promise<Article | null> => {
+        const title = cleanText(item.title);
+        if (!title || title.length < 10) return null;
 
-      let image = extractRssImage(item as unknown as Record<string, unknown>);
+        let image = extractRssImage(item as unknown as Record<string, unknown>);
 
-      // The article's own og:image comes first for every source, CardPlayer
-      // included. CardPlayer used to skip it on the belief that its pages
-      // refuse us, and 29% of its stories went out with a stock picture.
-      if (!image && item.link) {
-        const articleHtml = await fetchArticlePage(item.link);
-        image = extractArticleImage(articleHtml, item.link);
-      }
-
-      if (!image && item.link && source.name === 'CardPlayer') {
-        image = await extractCardPlayerImage(item.link);
-      }
-
-      if (!image && item.link && source.name !== 'CardPlayer') {
-        image = await fastFailImageProxy(item.link);
-      }
-
-      if (!image) image = getContextualFallbackImage(title);
-
-      if (image && item.link) {
-        const rawDate = item.isoDate ?? item.pubDate ?? null;
-        let publishedAt: string | null = null;
-        if (rawDate) {
-          const parsed = Date.parse(rawDate);
-          if (!Number.isNaN(parsed)) publishedAt = new Date(parsed).toISOString();
+        // The article's own og:image comes first for every source, CardPlayer
+        // included. CardPlayer used to skip it on the belief that its pages
+        // refuse us, and 29% of its stories went out with a stock picture.
+        if (!image && item.link) {
+          const articleHtml = await fetchArticlePage(item.link);
+          image = extractArticleImage(articleHtml, item.link);
         }
-        articles.push({ url: item.link, title, image, source, publishedAt });
-      }
-    }
+
+        if (!image && item.link && source.name === 'CardPlayer') {
+          image = await extractCardPlayerImage(item.link);
+        }
+
+        if (!image && item.link && source.name !== 'CardPlayer') {
+          image = await fastFailImageProxy(item.link);
+        }
+
+        if (!image) image = getContextualFallbackImage(title);
+
+        if (image && item.link) {
+          const rawDate = item.isoDate ?? item.pubDate ?? null;
+          let publishedAt: string | null = null;
+          if (rawDate) {
+            const parsed = Date.parse(rawDate);
+            if (!Number.isNaN(parsed)) publishedAt = new Date(parsed).toISOString();
+          }
+          return { url: item.link, title, image, source, publishedAt };
+        }
+        return null;
+      }),
+    );
+    return resolved.filter((a): a is Article => a !== null);
   } catch (err) {
     console.warn('[news-scraper] RSS error:', err instanceof Error ? err.message : err);
+    return [];
   }
-  return articles;
 }
 
 async function scrapeMSPT(html: string, source: NewsSource): Promise<Article[]> {
@@ -749,7 +773,7 @@ async function scrapeMSPT(html: string, source: NewsSource): Promise<Article[]> 
 }
 
 async function scrapeWSOP(html: string, source: NewsSource): Promise<Article[]> {
-  const articles: Article[] = [];
+  const candidates: Array<{ url: string; title: string }> = [];
   const seen = new Set<string>();
   const patterns = [
     /href=["']((?:https?:\/\/www\.wsop\.com)?\/news\/[^"']+)["'][^>]*>([^<]+)/gi,
@@ -758,9 +782,9 @@ async function scrapeWSOP(html: string, source: NewsSource): Promise<Article[]> 
     /<div[^>]*class=["'][^"']*(?:card|article|news-item|post)[^"']*["'][^>]*>[\s\S]*?<a[^>]+href=["']((?:https?:\/\/www\.wsop\.com)?\/[^"']+)["'][^>]*>[\s\S]*?<[^>]*>([^<]{15,})/gi,
   ];
   for (const pattern of patterns) {
-    if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
+    if (candidates.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
     for (const match of html.matchAll(pattern)) {
-      if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
+      if (candidates.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
       let url = match[1] ?? '';
       const title = cleanText(match[2] ?? '');
       if (!title || title.length < 15 || seen.has(url)) continue;
@@ -777,18 +801,22 @@ async function scrapeWSOP(html: string, source: NewsSource): Promise<Article[]> 
         continue;
       }
       if (!url.startsWith('http')) url = source.baseUrl + url;
+      if (seen.has(url)) continue;
       seen.add(url);
-      const articleHtml = await fetchPage(url);
-      let image = extractArticleImage(articleHtml, url);
-      if (!image) image = getContextualFallbackImage(title);
-      articles.push({ url, title, image, source });
+      candidates.push({ url, title });
     }
   }
-  return articles;
+  return Promise.all(
+    candidates.map(async ({ url, title }) => {
+      const articleHtml = await fetchPage(url);
+      const image = extractArticleImage(articleHtml, url) ?? getContextualFallbackImage(title);
+      return { url, title, image, source };
+    }),
+  );
 }
 
 async function scrapePokerfuse(html: string, source: NewsSource): Promise<Article[]> {
-  const articles: Article[] = [];
+  const candidates: Array<{ url: string; title: string }> = [];
   const seen = new Set<string>();
   const patterns = [
     /href=["']((?:https?:\/\/pokerfuse\.com)?\/latest-news\/\d{4}\/\d{1,2}\/[^"']+)["'][^>]*>([^<]+)/gi,
@@ -797,9 +825,9 @@ async function scrapePokerfuse(html: string, source: NewsSource): Promise<Articl
     /href=["']((?:https?:\/\/pokerfuse\.com)?\/(?:the-rail|live-poker)\/\d{4}\/\d{1,2}\/[^"']+)["'][^>]*>([^<]+)/gi,
   ];
   for (const pattern of patterns) {
-    if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
+    if (candidates.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
     for (const match of html.matchAll(pattern)) {
-      if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
+      if (candidates.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
       let url = match[1] ?? '';
       const title = cleanText(match[2] ?? '');
       if (!title || title.length < 15 || seen.has(url)) continue;
@@ -810,14 +838,18 @@ async function scrapePokerfuse(html: string, source: NewsSource): Promise<Articl
         continue;
       }
       if (!url.startsWith('http')) url = source.baseUrl + url;
+      if (seen.has(url)) continue;
       seen.add(url);
-      const articleHtml = await fetchPage(url);
-      let image = extractArticleImage(articleHtml, url);
-      if (!image) image = getContextualFallbackImage(title);
-      articles.push({ url, title, image, source });
+      candidates.push({ url, title });
     }
   }
-  return articles;
+  return Promise.all(
+    candidates.map(async ({ url, title }) => {
+      const articleHtml = await fetchPage(url);
+      const image = extractArticleImage(articleHtml, url) ?? getContextualFallbackImage(title);
+      return { url, title, image, source };
+    }),
+  );
 }
 
 async function scrapeCardPlayer(html: string, source: NewsSource): Promise<Article[]> {
@@ -945,8 +977,6 @@ export async function scrapePokerOrg(_html: string, source: NewsSource): Promise
   const now = new Date();
   const year = now.getUTCFullYear();
   const month = now.getUTCMonth() + 1;
-  // In January the previous month is December of the PREVIOUS year — the old
-  // `${year}-12` pointed at a sitemap that does not exist.
   const prevMonth = month === 1 ? 12 : month - 1;
   const prevYear = month === 1 ? year - 1 : year;
   const sitemapUrls = [
@@ -957,33 +987,40 @@ export async function scrapePokerOrg(_html: string, source: NewsSource): Promise
     if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
     const sitemapXml = await fetchPage(sitemapUrl);
     if (!sitemapXml) continue;
+    const candidateUrls: string[] = [];
+    const maxCandidates = (CONFIG.MAX_ARTICLES_PER_SOURCE - articles.length) + 3;
     for (const match of sitemapXml.matchAll(/<loc>([^<]+)<\/loc>/gi)) {
-      if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
+      if (candidateUrls.length >= maxCandidates) break;
       const url = match[1];
-      if (!url) continue;
-      if (!url.includes('/latest-news/')) continue;
-      if (seen.has(url)) continue;
+      if (!url || !url.includes('/latest-news/') || seen.has(url)) continue;
       seen.add(url);
-      const articleHtml = await fetchPage(url);
-      // No page, or no headline on it: skip the story. The next run tries
-      // again; a headline rebuilt from the address is never saved.
-      const title = extractArticleTitle(articleHtml, source.name);
-      if (!title) continue;
-      let image = extractArticleImage(articleHtml, url);
-      if (!image) image = getContextualFallbackImage(title);
-      articles.push({ url, title, image, source });
+      candidateUrls.push(url);
+    }
+    const fetched = await Promise.all(
+      candidateUrls.map(async (url): Promise<Article | null> => {
+        const articleHtml = await fetchPage(url);
+        const title = extractArticleTitle(articleHtml, source.name);
+        if (!title) return null;
+        let image = extractArticleImage(articleHtml, url);
+        if (!image) image = getContextualFallbackImage(title);
+        return { url, title, image, source };
+      }),
+    );
+    for (const item of fetched) {
+      if (!item) continue;
+      articles.push(item);
+      if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
     }
   }
   return articles;
 }
 
 /** Rows given their real headline per run, at most. */
-const POKER_ORG_HEAL_LIMIT = 40;
+const POKER_ORG_HEAL_LIMIT = 20;
 /**
- * No new batch of page fetches starts after this long, so the pass always
- * finishes inside the dispatcher's 120 s client timeout.
+ * Bounded heal budget inside the 35s route ceiling so healing never drags the run.
  */
-const POKER_ORG_HEAL_BUDGET_MS = 60_000;
+const POKER_ORG_HEAL_BUDGET_MS = 8_000;
 /** Page fetches in flight at once while healing. */
 const POKER_ORG_HEAL_CONCURRENCY = 5;
 /** Rows read per page while looking for address-built headlines. */
@@ -1296,16 +1333,18 @@ interface SourceStats {
 export async function mirrorArticleImage(article: Article): Promise<boolean> {
   if (!article.image) return false;
   if (isMirroredNewsImage(article.image)) return true;
-  const copy = await mirrorNewsImage(article.image, { referer: `${article.source.baseUrl}/` }).catch(() => null);
+  const copy = await mirrorNewsImage(article.image, {
+    referer: `${article.source.baseUrl}/`,
+    timeoutMs: SOURCE_FETCH_TIMEOUT_MS,
+  }).catch(() => null);
   if (!copy) return false;
   article.image = copy;
   return true;
 }
 
-/** The dispatcher allows this job 120 s and scraping takes about 11. */
-const BACKLOG_TURN_MS = 60_000;
-/** A summary already being written when this ends may take 25 s more. */
-const SUMMARY_TURN_MS = 45_000;
+/** Bounded post-scrape turns so every 2h fire completes well inside DEADLINE_MS = 35_000. */
+const BACKLOG_TURN_MS = 6_000;
+const SUMMARY_TURN_MS = 8_000;
 
 /**
  * Tells the site that new stories are in. It owns who asked for alerts, and
@@ -1318,21 +1357,29 @@ const SUMMARY_TURN_MS = 45_000;
 export async function sendNewsAlerts(rehearse: boolean): Promise<string> {
   const secret = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!secret) throw new Error('SUPABASE_SERVICE_ROLE_KEY is not set');
-  const response = await fetch(`https://smarter.poker/api/news/notify-new?hours=6&limit=10${rehearse ? '&dryRun=1' : ''}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${secret}` },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = (await response.json().catch(() => ({}))) as { pushed?: number; recipients?: number; error?: string };
-  if (!response.ok) throw new Error(`HTTP ${response.status} ${body.error ?? ''}`.trim());
-  return rehearse ? `ready for ${body.recipients ?? 0}` : `${body.pushed ?? 0} sent to ${body.recipients ?? 0}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), SOURCE_FETCH_TIMEOUT_MS);
+  try {
+    const response = await fetch(`https://smarter.poker/api/news/notify-new?hours=6&limit=10${rehearse ? '&dryRun=1' : ''}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${secret}` },
+      signal: ctrl.signal,
+    });
+    const body = (await response.json().catch(() => ({}))) as { pushed?: number; recipients?: number; error?: string };
+    if (!response.ok) throw new Error(`HTTP ${response.status} ${body.error ?? ''}`.trim());
+    return rehearse ? `ready for ${body.recipients ?? 0}` : `${body.pushed ?? 0} sent to ${body.recipients ?? 0}`;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-/** Open Claw drops this job at 120 seconds; leave room to answer. */
-const JOB_LIMIT_MS = 110_000;
+/** Strict active route ceiling (DEADLINE_MS - DEADLINE_RESERVE_MS = 32_000 ms). */
+const JOB_LIMIT_MS = DEADLINE_MS - DEADLINE_RESERVE_MS;
 
 export async function newsScraper(c: Context) {
   const startedAt = Date.now();
+  const hardDeadline = startedAt + JOB_LIMIT_MS;
+  let budgetHit = false;
   const results: {
     sources: Record<string, SourceStats>;
     totalSaved: number;
@@ -1355,99 +1402,167 @@ export async function newsScraper(c: Context) {
   };
 
   try {
-    const newsPosterId = await getNewsPosterId();
-    // Runs beside the sources so it adds no wall-clock time to the run.
-    const pokerOrgHeal = healPokerOrgHeadlines().catch((error: unknown) => {
-      const msg = error instanceof Error ? error.message : String(error);
-      results.errors.push(`Poker.org heal: ${msg}`);
+    const newsPosterId = await withDeadline(
+      getNewsPosterId(),
+      SOURCE_FETCH_TIMEOUT_MS,
+      'getNewsPosterId',
+    );
+    const sourcePhaseDeadline = Math.min(hardDeadline, startedAt + SOURCE_PHASE_BUDGET_MS);
+
+    // Runs beside the sources under its own 8s budget so it adds no wall-clock time.
+    const pokerOrgHeal = withDeadline(
+      healPokerOrgHeadlines(),
+      Math.max(1_000, sourcePhaseDeadline - Date.now()),
+      'Poker.org heal',
+    ).catch((error: unknown) => {
+      if (error instanceof DeadlineExceededError) {
+        budgetHit = true;
+      } else {
+        const msg = error instanceof Error ? error.message : String(error);
+        results.errors.push(`Poker.org heal: ${msg}`);
+      }
       return { checked: 0, healed: 0 };
     });
 
-    const sourceResults = await Promise.allSettled(
-      NEWS_SOURCES.map(async (source) => {
+    // Bounded concurrent source pool (SOURCE_CONCURRENCY = 4) with per-source deadline
+    // so one slow external news site never drags the entire cron to 80+ seconds.
+    const poolStopped = await inPool(
+      NEWS_SOURCES,
+      SOURCE_CONCURRENCY,
+      sourcePhaseDeadline,
+      async (source) => {
+        const perSourceMs = Math.min(
+          PER_SOURCE_BUDGET_MS,
+          Math.max(1_000, sourcePhaseDeadline - Date.now()),
+        );
         try {
-          let articles = await scrapeSource(source);
-          const sourceStats: SourceStats = { found: articles.length, saved: 0 };
+          const stats = await withDeadline(
+            (async () => {
+              const articles = await scrapeSource(source);
+              const sourceStats: SourceStats = { found: articles.length, saved: 0 };
 
-          for (const article of articles) {
-            const mirrored = await mirrorArticleImage(article);
-            if (mirrored) sourceStats.mirrored = (sourceStats.mirrored ?? 0) + 1;
-            else sourceStats.mirrorFailed = (sourceStats.mirrorFailed ?? 0) + 1;
-            const saved = await saveArticle(article, newsPosterId);
-            if (saved) sourceStats.saved++;
-          }
-
-          if (
-            source.name === 'PokerNews' &&
-            source.videoUrl &&
-            sourceStats.saved === 0
-          ) {
-            const videoHtml = await fetchPage(source.videoUrl);
-            if (videoHtml) {
-              const videoArticles = await scrapePokerNewsVideos(videoHtml, source);
-              sourceStats.found += videoArticles.length;
-              for (const video of videoArticles) {
-                await mirrorArticleImage(video);
-                const saved = await saveArticle(video, newsPosterId);
+              for (const article of articles) {
+                const mirrored = await mirrorArticleImage(article);
+                if (mirrored) sourceStats.mirrored = (sourceStats.mirrored ?? 0) + 1;
+                else sourceStats.mirrorFailed = (sourceStats.mirrorFailed ?? 0) + 1;
+                const saved = await saveArticle(article, newsPosterId);
                 if (saved) sourceStats.saved++;
               }
-            }
-          }
 
-          return { name: source.name, stats: sourceStats };
+              if (
+                source.name === 'PokerNews' &&
+                source.videoUrl &&
+                sourceStats.saved === 0 &&
+                Date.now() < sourcePhaseDeadline
+              ) {
+                const videoHtml = await fetchPage(source.videoUrl);
+                if (videoHtml) {
+                  const videoArticles = await scrapePokerNewsVideos(videoHtml, source);
+                  sourceStats.found += videoArticles.length;
+                  for (const video of videoArticles) {
+                    await mirrorArticleImage(video);
+                    const saved = await saveArticle(video, newsPosterId);
+                    if (saved) sourceStats.saved++;
+                  }
+                }
+              }
+
+              return sourceStats;
+            })(),
+            perSourceMs,
+            `source ${source.name}`,
+          );
+          results.sources[source.name] = stats;
+          results.totalSaved += stats.saved;
         } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          throw { name: source.name, message: msg };
+          if (error instanceof DeadlineExceededError) budgetHit = true;
+          const message = error instanceof Error ? error.message : String(error);
+          results.sources[source.name] = { found: 0, saved: 0, error: message };
+          results.errors.push(`${source.name}: ${message}`);
         }
-      }),
+      },
     );
+    if (poolStopped) budgetHit = true;
 
-    for (const result of sourceResults) {
-      if (result.status === 'fulfilled') {
-        const { name, stats } = result.value;
-        results.sources[name] = stats;
-        results.totalSaved += stats.saved;
-      } else {
-        const reason = result.reason as { name?: string; message?: string };
-        const name = reason?.name ?? 'unknown';
-        const message = reason?.message ?? 'unknown error';
-        results.sources[name] = { found: 0, saved: 0, error: message };
-        results.errors.push(`${name}: ${message}`);
-      }
-    }
-
-    // After summaries, so an alert can carry one; beside the recaps, so it adds no time.
     const tellFollowers = async (): Promise<void> => {
+      if (Date.now() >= hardDeadline) {
+        budgetHit = true;
+        return;
+      }
       let problem: string | null = null;
       try {
-        results.alerts = await sendNewsAlerts(results.totalSaved === 0);
+        results.alerts = await withDeadline(
+          sendNewsAlerts(results.totalSaved === 0),
+          Math.max(1_000, Math.min(SOURCE_FETCH_TIMEOUT_MS, hardDeadline - Date.now())),
+          'sendNewsAlerts',
+        );
       } catch (err) {
+        if (err instanceof DeadlineExceededError) {
+          budgetHit = true;
+          return;
+        }
         problem = err instanceof Error ? err.message : String(err);
         results.errors.push(`news alerts: ${problem}`);
       }
-      await reportAlertDelivery(problem).catch((err: unknown) => { results.errors.push(`news alert report: ${String(err)}`); });
+      await reportAlertDelivery(problem).catch((err: unknown) => {
+        results.errors.push(`news alert report: ${String(err)}`);
+      });
     };
-    results.pokerOrgHeal = await pokerOrgHeal;
-    results.archived = await archiveOldArticles();
-    // Stories are saved by now, so a failure in any of these costs nothing but
-    // time. They share one turn, so the run takes no longer than it did.
+
     const failed = (what: string) => (error: unknown) => {
+      if (error instanceof DeadlineExceededError) {
+        budgetHit = true;
+        return undefined;
+      }
       results.errors.push(`${what}: ${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     };
+    const remMs = () => Math.max(0, hardDeadline - Date.now());
+    const boundedPostTask = <T>(label: string, fn: () => Promise<T>): Promise<T | undefined> => {
+      const budget = remMs();
+      if (budget < 500) {
+        budgetHit = true;
+        return Promise.resolve(undefined);
+      }
+      return withDeadline(fn(), budget, label).catch(failed(label));
+    };
+
+    results.pokerOrgHeal = await pokerOrgHeal;
+    const archiveTask = archiveOldArticles();
+    results.archived =
+      remMs() >= 500
+        ? await withDeadline(archiveTask, remMs(), 'archiveOldArticles').catch(() => {
+            budgetHit = true;
+            return 0;
+          })
+        : 0;
+
+    const summaryDeadline = Math.min(hardDeadline, Date.now() + SUMMARY_TURN_MS);
     const [backlog, summaries, quiet, recaps, storyCheck, relabelled] = await Promise.all([
-      copyNewsBacklog(BACKLOG_TURN_MS).catch(failed('image backlog')),
-      summariseRecentStories(Date.now() + SUMMARY_TURN_MS)
-        .catch(failed('summaries'))
-        .then(async (report) => { await tellFollowers(); return report; }),
-      checkQuietSources().catch(failed('quiet sources')),
+      remMs() >= 500
+        ? withDeadline(
+            copyNewsBacklog(BACKLOG_TURN_MS),
+            remMs(),
+            'image backlog',
+          ).catch(failed('image backlog'))
+        : (budgetHit = true, Promise.resolve(undefined)),
+      boundedPostTask('summaries', () => summariseRecentStories(summaryDeadline)).then(
+        async (report) => {
+          await tellFollowers();
+          return report;
+        },
+      ),
+      boundedPostTask('quiet sources', () => checkQuietSources()),
       Date.now() - startedAt + RECAP_MIN_MS < JOB_LIMIT_MS
-        ? writeNewsRecaps(Date.now(), startedAt + JOB_LIMIT_MS).catch(failed('recaps'))
-        : undefined,
-      checkNewsStoriesAsReader()
-        .then(async (check) => { await reportStoryCheck(check); return check; })
-        .catch(failed('story check')),
-      sortStoriesByTopic().catch(failed('topic sort')),
+        ? boundedPostTask('recaps', () => writeNewsRecaps(Date.now(), hardDeadline))
+        : Promise.resolve(undefined),
+      boundedPostTask('story check', () =>
+        checkNewsStoriesAsReader().then(async (check) => {
+          await reportStoryCheck(check);
+          return check;
+        }),
+      ),
+      boundedPostTask('topic sort', () => sortStoriesByTopic()),
     ]);
     results.imageBacklog = backlog;
     results.summaries = summaries;
@@ -1459,11 +1574,13 @@ export async function newsScraper(c: Context) {
       && (summaries?.written ?? 0) > 0
       && Date.now() - startedAt + RECAP_MIN_MS < JOB_LIMIT_MS
     ) {
-      const extra = await writeNewsRecaps(
-        Date.now(),
-        startedAt + JOB_LIMIT_MS,
-        RECAPS_PER_RUN - (finalRecaps?.tried ?? 0),
-      ).catch(failed('recaps'));
+      const extra = await boundedPostTask('recaps', () =>
+        writeNewsRecaps(
+          Date.now(),
+          hardDeadline,
+          RECAPS_PER_RUN - (finalRecaps?.tried ?? 0),
+        ),
+      );
       if (extra) {
         finalRecaps = finalRecaps
           ? {
@@ -1478,14 +1595,30 @@ export async function newsScraper(c: Context) {
     results.recaps = finalRecaps;
     results.storyCheck = storyCheck;
 
+    const durationMs = Date.now() - startedAt;
+    if (Date.now() >= hardDeadline) budgetHit = true;
+
     return c.json({
       success: true,
+      duration_ms: durationMs,
+      deadline_ms: DEADLINE_MS,
+      budget_hit: budgetHit,
       timestamp: new Date().toISOString(),
       results,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn('[news-scraper] fatal:', msg);
-    return c.json({ success: false, error: msg, results }, 500);
+    return c.json(
+      {
+        success: false,
+        error: msg,
+        duration_ms: Date.now() - startedAt,
+        deadline_ms: DEADLINE_MS,
+        budget_hit: budgetHit,
+        results,
+      },
+      500,
+    );
   }
 }

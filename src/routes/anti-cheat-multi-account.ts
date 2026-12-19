@@ -45,13 +45,35 @@
  * Auth: /cron/* middleware chain.
  */
 import type { Context } from 'hono';
-import { getSupabase } from '../lib/supabase.js';
+import { getSupabase, getSupabaseWithTimeout } from '../lib/supabase.js';
 import { resolveScanWindow, ScanWindowError, dedupeSinceFor } from '../lib/scanWindow.js';
 import { refreshOneStaleSource, type RefreshOutcome } from '../lib/sharedIpRanges.js';
+import { withDeadline } from '../lib/withDeadline.js';
 
 const DETECTOR = 'multi_account_v3';
 const SCAN_WINDOW_HOURS = 24 * 14; // 2+ shared household IPs needs more than a day of history
 const FLAG_DEDUPE_HOURS = 24 * 7; // the same pair is not re-flagged for a week
+export const DEADLINE_MS = 90_000;
+export const RPC_DEADLINE_MS = 65_000; // above detect_multi_account_v3 statement_timeout ('60s')
+export const RECEIPT_QUERY_DEADLINE_MS = 15_000;
+export const SIGNAL_SAMPLE_LIMIT = 1_000;
+export const MIN_EVENTS_FOR_NON_VACUOUS_RECEIPT = 10;
+
+export interface MultiAccountScanReceipt {
+  events_scanned: number;
+  sessions_scanned: number;
+  distinct_users_extracted: number;
+  distinct_devices_extracted: number;
+  distinct_ips_extracted: number;
+  distinct_signals_extracted: number;
+  clusters_evaluated: number;
+}
+
+interface SightingRow {
+  user_id?: unknown;
+  device_id?: unknown;
+  ip?: unknown;
+}
 
 interface ScanResult {
   pairs_scanned: number;
@@ -72,9 +94,16 @@ interface PairRow {
   hand_numbers: Array<number | string>;
 }
 
+function nonEmptyString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 export async function antiCheatMultiAccount(c: Context) {
   const supabase = getSupabase();
-  const startedAt = new Date().toISOString();
+  const startedMs = Date.now();
+  const startedAt = new Date(startedMs).toISOString();
 
   let scanWindow;
   try {
@@ -94,21 +123,197 @@ export async function antiCheatMultiAccount(c: Context) {
     errors: [],
   };
 
-  // No fallback to raw audit rows: a detector that cannot apply its rules
-  // reports an error instead of flagging on a weaker signal.
-  const { data, error: rpcErr } = await supabase.rpc('detect_multi_account_v3', {
-    p_since: since,
-    p_until: until,
-  } as Record<string, unknown>);
-
-  if (rpcErr) {
+  // Non-vacuous input signal sample from anti_cheat_device_sightings so schema
+  // drift or empty device/IP fields cannot silently masquerade as a clean 0-pair run.
+  let sightingRows: SightingRow[] = [];
+  let sightingsCount: number | null = null;
+  try {
+    const receiptClient = getSupabaseWithTimeout(RECEIPT_QUERY_DEADLINE_MS);
+    const { data: sightingsData, count, error: sightingsErr } = await withDeadline(
+      receiptClient
+        .from('anti_cheat_device_sightings')
+        .select('user_id, device_id, ip', { count: 'exact' })
+        .gte('last_seen', since)
+        .lt('last_seen', until)
+        .order('last_seen', { ascending: false })
+        .limit(SIGNAL_SAMPLE_LIMIT),
+      RECEIPT_QUERY_DEADLINE_MS,
+      'anti_cheat_device_sightings receipt scan',
+    );
+    if (sightingsErr) {
+      return c.json(
+        {
+          ok: false,
+          detector: DETECTOR,
+          error: `anti_cheat_device_sightings: ${sightingsErr.message}`,
+        },
+        500,
+      );
+    }
+    if (!Array.isArray(sightingsData)) {
+      return c.json(
+        {
+          ok: false,
+          detector: DETECTOR,
+          error: 'anti_cheat_device_sightings: malformed rows payload',
+        },
+        500,
+      );
+    }
+    sightingRows = sightingsData as SightingRow[];
+    sightingsCount = typeof count === 'number' ? count : null;
+  } catch (err) {
     return c.json(
-      { ok: false, detector: DETECTOR, error: `detect_multi_account_v3: ${rpcErr.message}` },
+      {
+        ok: false,
+        detector: DETECTOR,
+        error: `anti_cheat_device_sightings: ${err instanceof Error ? err.message : 'read failed'}`,
+      },
       500,
     );
   }
 
-  const pairs = (data ?? []) as PairRow[];
+  const distinctUsers = new Set<string>();
+  const distinctDevices = new Set<string>();
+  const distinctIps = new Set<string>();
+  const deviceClusters = new Map<string, Set<string>>();
+  const ipClusters = new Map<string, Set<string>>();
+
+  for (const row of sightingRows) {
+    const uid = nonEmptyString(row?.user_id);
+    if (!uid) continue;
+    const deviceId = nonEmptyString(row?.device_id);
+    const ipAddr = nonEmptyString(row?.ip);
+    if (!deviceId && !ipAddr) continue;
+
+    distinctUsers.add(uid);
+    if (deviceId) {
+      distinctDevices.add(deviceId);
+      const bucket = deviceClusters.get(deviceId) ?? new Set<string>();
+      bucket.add(uid);
+      deviceClusters.set(deviceId, bucket);
+    }
+    if (ipAddr) {
+      distinctIps.add(ipAddr);
+      const bucket = ipClusters.get(ipAddr) ?? new Set<string>();
+      bucket.add(uid);
+      ipClusters.set(ipAddr, bucket);
+    }
+  }
+
+  // No fallback to raw audit rows: a detector that cannot apply its rules
+  // reports an error instead of flagging on a weaker signal.
+  let rawRpcData: unknown;
+  try {
+    const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
+    const { data, error: rpcErr } = await withDeadline(
+      rpcClient.rpc('detect_multi_account_v3', {
+        p_since: since,
+        p_until: until,
+      } as Record<string, unknown>),
+      RPC_DEADLINE_MS,
+      'detect_multi_account_v3 RPC',
+    );
+    if (rpcErr) {
+      return c.json(
+        { ok: false, detector: DETECTOR, error: `detect_multi_account_v3: ${rpcErr.message}` },
+        500,
+      );
+    }
+    rawRpcData = data;
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        detector: DETECTOR,
+        error: `detect_multi_account_v3: ${err instanceof Error ? err.message : 'rpc failed'}`,
+      },
+      500,
+    );
+  }
+
+  if (!Array.isArray(rawRpcData)) {
+    return c.json(
+      { ok: false, detector: DETECTOR, error: 'detect_multi_account_v3: expected array payload' },
+      500,
+    );
+  }
+
+  const rawPairs = rawRpcData as PairRow[];
+  const pairs: PairRow[] = [];
+  let pairSignalsExtracted = 0;
+  for (const candidate of rawPairs) {
+    const userA = nonEmptyString(candidate?.user_a);
+    const userB = nonEmptyString(candidate?.user_b);
+    const hasLinkSignal =
+      Number(candidate?.shared_devices ?? 0) > 0 ||
+      Number(candidate?.shared_ips ?? 0) > 0 ||
+      (Array.isArray(candidate?.ips) && candidate.ips.length > 0) ||
+      (Array.isArray(candidate?.evidence) && candidate.evidence.length > 0);
+    if (!userA || !userB || userA === userB || !hasLinkSignal) continue;
+    distinctUsers.add(userA);
+    distinctUsers.add(userB);
+    if (Array.isArray(candidate.ips)) {
+      for (const ip of candidate.ips) {
+        const cleanIp = nonEmptyString(ip);
+        if (cleanIp) distinctIps.add(cleanIp);
+      }
+    }
+    pairSignalsExtracted +=
+      Math.max(0, Number(candidate.shared_devices ?? 0)) +
+      Math.max(0, Number(candidate.shared_ips ?? 0));
+    pairs.push(candidate);
+  }
+
+  const sessionsScanned = sightingRows.length;
+  const eventsScanned = Math.max(sightingsCount ?? sessionsScanned, sessionsScanned);
+  const distinctSignalsExtracted =
+    distinctDevices.size + distinctIps.size > 0
+      ? distinctDevices.size + distinctIps.size
+      : pairSignalsExtracted;
+  const clustersEvaluated = deviceClusters.size + ipClusters.size + pairs.length;
+
+  const scanReceipt: MultiAccountScanReceipt = {
+    events_scanned: eventsScanned,
+    sessions_scanned: sessionsScanned,
+    distinct_users_extracted: distinctUsers.size,
+    distinct_devices_extracted: distinctDevices.size,
+    distinct_ips_extracted: distinctIps.size,
+    distinct_signals_extracted: distinctSignalsExtracted,
+    clusters_evaluated: clustersEvaluated,
+  };
+
+  if (rawPairs.length > 0 && pairs.length === 0) {
+    return c.json(
+      {
+        ok: false,
+        detector: DETECTOR,
+        error: `detect_multi_account_v3 blind scan: ${rawPairs.length} candidate pair rows had 0 extractable user/device/IP signals`,
+        ...scanReceipt,
+        scan_receipt: scanReceipt,
+      },
+      500,
+    );
+  }
+
+  if (
+    sessionsScanned >= MIN_EVENTS_FOR_NON_VACUOUS_RECEIPT &&
+    (distinctSignalsExtracted === 0 || distinctUsers.size === 0)
+  ) {
+    return c.json(
+      {
+        ok: false,
+        detector: DETECTOR,
+        error:
+          `anti-cheat-multi-account blind scan: ${sessionsScanned} session rows scanned ` +
+          `(${eventsScanned} total in window) with 0 extractable user/device/IP signals`,
+        ...scanReceipt,
+        scan_receipt: scanReceipt,
+      },
+      500,
+    );
+  }
+
   result.pairs_scanned = pairs.length;
 
   for (const p of pairs) {
@@ -178,10 +383,13 @@ export async function antiCheatMultiAccount(c: Context) {
     detector: DETECTOR,
     started_at: startedAt,
     completed_at: new Date().toISOString(),
+    duration_ms: Date.now() - startedMs,
     window_hours: SCAN_WINDOW_HOURS,
     window: { start: since, end: until },
     window_overridden: scanWindow.overridden,
     dry_run: scanWindow.dryRun,
+    ...scanReceipt,
+    scan_receipt: scanReceipt,
     ...result,
   });
 }

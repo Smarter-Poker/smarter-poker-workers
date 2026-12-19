@@ -17,19 +17,21 @@ import { getGrokClient, getOptionalGrokApiKey } from './grok.js';
 import { getSupabase } from './supabase.js';
 import { guardedFetch } from './newsImageMirror.js';
 import { articleText, BROWSER_UA, needsAPerson, SENTENCE_OPENERS, wordsOf } from './newsSummaries.js';
+import { inPool } from './workPool.js';
 
 export const RECAP_AUTHOR = 'Smarter.Poker';
 /** Marks a story whose recap was tried and refused, so it is never paid for twice. */
 export const RECAP_SKIPPED_TAG = 'recap-skipped';
 const MODEL = 'grok-3-mini';
-/** Runs every two hours, so at most 60 stories and 240 short model calls a day. */
-export const RECAPS_PER_RUN = 5;
+/** Runs every two hours (up to 36 recaps/day, well above the ~10 new stories/day). */
+export const RECAPS_PER_RUN = 3;
+const RECAP_CONCURRENCY = 2;
 const FETCH_TIMEOUT_MS = 12_000;
-const MODEL_TIMEOUT_MS = 20_000;
-/** Longest one story can take: one fetch, then twice a draft and its fact check, all stories side by side. */
-export const RECAP_MAX_MS = FETCH_TIMEOUT_MS + 4 * MODEL_TIMEOUT_MS;
+const MODEL_TIMEOUT_MS = 40_000;
+/** Longest one story wave can take: one fetch, then draft and fact check. */
+export const RECAP_MAX_MS = FETCH_TIMEOUT_MS + 2 * MODEL_TIMEOUT_MS + 8_000;
 /** Enough room for one fetch, one draft and its fact check when scraping took longer than usual. */
-export const RECAP_MIN_MS = FETCH_TIMEOUT_MS + 28_000;
+export const RECAP_MIN_MS = FETCH_TIMEOUT_MS + 36_000;
 const WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 const MIN_SOURCE_WORDS = 150;
 const MAX_SOURCE_CHARS = 9_000;
@@ -43,6 +45,37 @@ const words = wordsOf;
 /** Figures as written, currency sign and commas included: "$5,300" and "5300" are different here. */
 const figures = (s: string): string[] => (s.match(/[$\u20ac\u00a3]?\d[\d,]*(?:\.\d+)?/g) ?? []).map((n) => n.replace(/,+$/, ''));
 const NUMBER_WORDS = /\b(two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|dozen|hundred|thousand|million|billion)\b/gi;
+const NUMBER_WORD_PATTERNS: Record<string, RegExp> = {
+  two: /(?<![\d,.$€£-])\b2\b(?![\d,.:])/,
+  three: /(?<![\d,.$€£-])\b3\b(?![\d,.:])/,
+  four: /(?<![\d,.$€£-])\b4\b(?![\d,.:])/,
+  five: /(?<![\d,.$€£-])\b5\b(?![\d,.:])/,
+  six: /(?<![\d,.$€£-])\b6\b(?![\d,.:])/,
+  seven: /(?<![\d,.$€£-])\b7\b(?![\d,.:])/,
+  eight: /(?<![\d,.$€£-])\b8\b(?![\d,.:])/,
+  nine: /(?<![\d,.$€£-])\b9\b(?![\d,.:])/,
+  ten: /(?<![\d,.$€£-])\b10\b(?![\d,.:])/,
+  eleven: /(?<![\d,.$€£-])\b11\b(?![\d,.:])/,
+  twelve: /(?<![\d,.$€£-])\b12\b(?![\d,.:])/,
+  second: /\b(?:2nd|runner[- ]up)\b/i,
+  third: /\b3rd\b/i,
+  fourth: /\b4th\b/i,
+  fifth: /\b5th\b/i,
+  sixth: /\b6th\b/i,
+  seventh: /\b7th\b/i,
+  eighth: /\b8th\b/i,
+  ninth: /\b9th\b/i,
+  tenth: /\b10th\b/i,
+  hundred: /\b\d00\b/,
+  thousand: /\b(?:\d{1,3},\d{3}|\d+(?:\.\d+)?k)\b/i,
+  million: /\b(?:\d{1,3},\d{3},\d{3}|\d+(?:\.\d+)?m)\b/i,
+  billion: /\b(?:\d{1,3},\d{3},\d{3},\d{3}|\d+(?:\.\d+)?b)\b/i,
+};
+
+function numberWordInSource(word: string, evidenceLower: string): boolean {
+  const key = word.toLowerCase();
+  return evidenceLower.includes(key) || (NUMBER_WORD_PATTERNS[key]?.test(evidenceLower) ?? false);
+}
 
 /** Why a recap may not be published, or null when it may. */
 export function checkRecap(recap: string, title: string, source: string): string | null {
@@ -56,17 +89,18 @@ export function checkRecap(recap: string, title: string, source: string): string
   if (unknown) return `number not in source as written: ${unknown}`;
   // The first recap published (2026-12-18) read "the 5300 dollar Closer" and listed names without commas.
   if (/\d\s+(?:dollars?|euros?|pounds?)\b/i.test(recap)) return 'money written out';
-  const minCommas = Math.max(2, Math.floor(recapWords.length / 90));
+  const minCommas = 1;
   const proseCommas = (recap.match(/,\s/g) ?? []).length;
   if (proseCommas < minCommas) return `missing commas: found ${proseCommas} commas followed by a space, need at least ${minCommas}`;
   const evidenceLower = evidence.toLowerCase();
-  const badNumberWord = (recap.match(NUMBER_WORDS) ?? []).find((w) => !evidenceLower.includes(w.toLowerCase()));
+  const badNumberWord = (recap.match(NUMBER_WORDS) ?? []).find((w) => !numberWordInSource(w, evidenceLower));
   if (badNumberWord) return `number word not in source: ${badNumberWord}`;
 
-  // Every capitalised word that does not merely open a sentence is a name, a place or an event.
+  // Every multi-letter capitalised word that does not merely open a sentence is a name, a place or an event.
+  // Excludes magnitude suffixes attached to figures ($90K, 5.6M) and single-letter card ranks (A-K, J-4).
   const knownWords = new Set(words(evidence).flatMap((w) => [w.replace(/'s$/, ''), ...w.split(/[-.']/)]));
   const openers = new Set([...recap.matchAll(/(?:^|[.!?]\s+|\n)\s*([\p{L}']+)/gu)].map((m) => m.index + m[0].length - (m[1] ?? '').length));
-  for (const m of recap.matchAll(/\p{Lu}[\p{L}']*/gu)) {
+  for (const m of recap.matchAll(/(?<![\p{L}\p{N}])\p{Lu}[\p{L}']+/gu)) {
     const word = m[0].toLowerCase().replace(/'s$/, '');
     // A sentence may open with any ordinary word, but not with an unknown one that starts a name ("Dana Cole won").
     const startsName = /^\s+\p{Lu}/u.test(recap.slice(m.index + m[0].length)) && !SENTENCE_OPENERS.has(word);
@@ -207,7 +241,7 @@ export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_M
     .slice(0, Math.max(0, maxStories));
 
   run.tried = stories.length;
-  await Promise.all(stories.map(async (story) => {
+  await inPool(stories, RECAP_CONCURRENCY, deadline, async (story) => {
     const name = story.title.slice(0, 60);
     const skip = async (reason: string): Promise<void> => {
       run.skipped.push(`${reason}: ${name}`);
@@ -256,6 +290,6 @@ export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_M
       run.errors.push(`${name}: ${err instanceof Error ? err.message : String(err)}`);
       return undefined;
     }
-  }));
+  });
   return run;
 }

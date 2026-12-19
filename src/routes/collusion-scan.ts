@@ -132,6 +132,17 @@ const WIN_RATE_MIN_Z = 4;
 // multiple-comparisons reason.
 const SOFT_PLAY_MIN_Z = 4;
 const TIMING_MIN_Z = 4;
+export const MIN_HANDS_FOR_NON_VACUOUS_RECEIPT = 5;
+
+export interface CollusionScanReceipt {
+  hands_scanned: number;
+  players_extracted: number;
+  seats_extracted: number;
+  winners_extracted: number;
+  actions_extracted: number;
+  distinct_players: number;
+  pairs_evaluated: number;
+}
 
 interface PlayerSeat {
   user_id?: string;
@@ -237,7 +248,7 @@ function extractPlayerIds(handRow: HandRow): string[] {
     .filter((id): id is string => !!id);
 }
 
-function scanChipDump(hands: HandRow[]): Finding[] {
+function scanChipDump(hands: HandRow[], evaluatedPairs?: Set<string>): Finding[] {
   interface CDStat {
     a: string;
     b: string;
@@ -277,6 +288,7 @@ function scanChipDump(hands: HandRow[]): Finding[] {
         if (winner === stat.a) stat.bLoses += 1;
         else if (winner === stat.b) stat.aLoses += 1;
         pairStats.set(key, stat);
+        evaluatedPairs?.add(key);
       }
     }
   }
@@ -353,7 +365,7 @@ function scanChipDump(hands: HandRow[]): Finding[] {
  * binomial test WIN_RATE_ANOMALY uses, against the population's own checkdown
  * rate rather than a guessed constant.
  */
-function scanSoftPlay(hands: HandRow[]): Finding[] {
+function scanSoftPlay(hands: HandRow[], evaluatedPairs?: Set<string>): Finding[] {
   interface SPStat {
     a: string;
     b: string;
@@ -403,6 +415,7 @@ function scanSoftPlay(hands: HandRow[]): Finding[] {
           totalCheckdowns += 1;
         }
         pairStats.set(key, stat);
+        evaluatedPairs?.add(key);
       }
     }
   }
@@ -455,6 +468,9 @@ interface TStat {
 export class TimingCorrelationAccumulator {
   private readonly pairStats = new Map<string, TStat>();
   actionCount = 0;
+  recordEvaluatedPairs(into: Set<string>): void {
+    for (const key of this.pairStats.keys()) into.add(key);
+  }
   addHand(handActions: ActionRow[]): void {
     this.actionCount += handActions.length;
     handActions.sort(
@@ -605,7 +621,7 @@ function scanTimingCorrelation(actions: ActionRow[]): Finding[] {
  * hands lands near 9 sigma. The bar rejects noise, not dumping. The unit tests
  * pin both directions.
  */
-function scanWinRateAnomaly(hands: HandRow[]): Finding[] {
+function scanWinRateAnomaly(hands: HandRow[], evaluatedPairs?: Set<string>): Finding[] {
   interface WStat {
     a: string;
     b: string;
@@ -663,6 +679,7 @@ function scanWinRateAnomaly(hands: HandRow[]): Finding[] {
         stat.mean += delta / stat.handsTogether;
         stat.m2 += delta * (step - stat.mean);
         pairStats.set(key, stat);
+        evaluatedPairs?.add(key);
       }
     }
   }
@@ -791,10 +808,22 @@ export async function collusionScan(c: Context) {
   // played a hand since the last run. Reported explicitly so an empty result
   // is never confused with a clean one.
   if (windowEnd.getTime() <= windowStart.getTime()) {
+    const emptyReceipt: CollusionScanReceipt = {
+      hands_scanned: 0,
+      players_extracted: 0,
+      seats_extracted: 0,
+      winners_extracted: 0,
+      actions_extracted: 0,
+      distinct_players: 0,
+      pairs_evaluated: 0,
+    };
     return c.json({
+      ok: true,
       success: true,
       resumed,
       no_new_hands: true,
+      ...emptyReceipt,
+      scan_receipt: emptyReceipt,
       window: { start: windowStart.toISOString(), end: windowEnd.toISOString() },
       duration_ms: Date.now() - scanStart,
     });
@@ -818,6 +847,10 @@ export async function collusionScan(c: Context) {
     // scan had only ever seen ~0.36% of a 24h window. See lib/pagedSelect.ts.
     const handsRows: HandRow[] = [];
     const timing = new TimingCorrelationAccumulator();
+    let seatsExtracted = 0;
+    let winnersExtracted = 0;
+    let actionsExtracted = 0;
+    const distinctPlayers = new Set<string>();
     let handsTruncated: boolean;
     let readBudgetHit = false;
     let readComplete = false;
@@ -874,12 +907,30 @@ export async function collusionScan(c: Context) {
           // that is inferred rather than measured.
           onPage: (batch) => {
             for (const h of batch) {
+              const seatIds = extractPlayerIds(h);
+              seatsExtracted += seatIds.length;
+              for (const pid of seatIds) distinctPlayers.add(pid);
+
+              const rawWinners = Array.isArray(h.winners) ? h.winners : [];
+              for (const w of rawWinners) {
+                const wid = w?.user_id ?? w?.userId ?? w?.id;
+                if (wid) {
+                  winnersExtracted += 1;
+                  distinctPlayers.add(wid);
+                }
+              }
+
               const handActions: ActionRow[] = [];
               for (const a of (Array.isArray(h.actions) ? h.actions : []) as Array<
                 Record<string, unknown>
               >) {
                 const uid = (a.userId ?? a.user_id ?? a.id) as string | undefined;
                 const tsRaw = (a.timestamp ?? a.ts ?? a.time) as number | undefined;
+                const actionVerb = typeof a.action === 'string' && a.action.trim() !== '' ? a.action : null;
+                if (uid && (typeof tsRaw === 'number' || actionVerb !== null)) {
+                  actionsExtracted += 1;
+                  distinctPlayers.add(uid);
+                }
                 if (!uid || typeof tsRaw !== 'number') continue;
                 handActions.push({
                   id: `${h.id}:${tsRaw}:${uid}`,
@@ -888,7 +939,7 @@ export async function collusionScan(c: Context) {
                   user_id: uid,
                   created_at: new Date(tsRaw).toISOString(),
                   street: ((a.stage ?? a.street) as string | undefined) ?? null,
-                  action: (a.action as string | undefined) ?? null,
+                  action: actionVerb,
                 });
               }
               timing.addHand(handActions);
@@ -951,12 +1002,60 @@ export async function collusionScan(c: Context) {
     // now happens in the onPage fold above, as each page arrives, so the raw
     // JSONB is never held for the whole window.
 
+    const evaluatedPairs = new Set<string>();
     const findings: Finding[] = [
-      ...scanChipDump(handsRows),
-      ...scanSoftPlay(handsRows),
+      ...scanChipDump(handsRows, evaluatedPairs),
+      ...scanSoftPlay(handsRows, evaluatedPairs),
       ...timing.findings(),
-      ...scanWinRateAnomaly(handsRows),
+      ...scanWinRateAnomaly(handsRows, evaluatedPairs),
     ];
+    timing.recordEvaluatedPairs(evaluatedPairs);
+
+    const scanReceipt: CollusionScanReceipt = {
+      hands_scanned: handsRows.length,
+      players_extracted: seatsExtracted,
+      seats_extracted: seatsExtracted,
+      winners_extracted: winnersExtracted,
+      actions_extracted: actionsExtracted,
+      distinct_players: distinctPlayers.size,
+      pairs_evaluated: evaluatedPairs.size,
+    };
+
+    // NON-VACUOUS SCAN RECEIPT GUARD (2026-12-19):
+    // Never report a clean scan or advance ca_collusion_scan_state if >= 5 hands
+    // were read from hand_history and zero players/seats/actions/pairs could
+    // be extracted (e.g. JSONB key drift in players / actions / winners).
+    if (
+      scanReceipt.hands_scanned >= MIN_HANDS_FOR_NON_VACUOUS_RECEIPT &&
+      ((scanReceipt.seats_extracted === 0 && scanReceipt.actions_extracted === 0) ||
+        (scanReceipt.winners_extracted === 0 && scanReceipt.actions_extracted === 0) ||
+        scanReceipt.pairs_evaluated === 0)
+    ) {
+      const blindError =
+        `collusion-scan blind scan: ${scanReceipt.hands_scanned} hands scanned ` +
+        `with ${scanReceipt.seats_extracted} seats, ${scanReceipt.winners_extracted} winners, ` +
+        `${scanReceipt.actions_extracted} actions, and ${scanReceipt.pairs_evaluated} pairs evaluated ` +
+        '(possible hand_history schema drift)';
+      console.warn('[collusion-scan]', blindError);
+      return c.json(
+        {
+          ok: false,
+          success: false,
+          error: blindError,
+          ...scanReceipt,
+          scan_receipt: scanReceipt,
+          scanned_hands: handsRows.length,
+          scanned_actions: timing.actionCount,
+          state_advanced: false,
+          window: {
+            start: windowStart.toISOString(),
+            end: windowEnd.toISOString(),
+          },
+          duration_ms: Date.now() - scanStart,
+        },
+        500,
+      );
+    }
 
     // ── NO IDENTITY FILTER. CLAUDE.md 10.5, PHASE5-CONTRACTS section 0 rule 4 ──
     // Between 2026-09-01 and 2026-09-04 this scan dropped every pair in which
@@ -1073,6 +1172,7 @@ export async function collusionScan(c: Context) {
 
     const durationMs = Date.now() - scanStart;
     return c.json({
+      ok: true,
       success: true,
       dry_run: scanWindow.dryRun,
       window_overridden: scanWindow.overridden,
@@ -1113,6 +1213,8 @@ export async function collusionScan(c: Context) {
         // No pair is excluded by who the players are. CLAUDE.md 10.5.
         identity_filtered: false,
       },
+      ...scanReceipt,
+      scan_receipt: scanReceipt,
       scanned_hands: handsRows.length,
       scanned_actions: timing.actionCount,
       findings: findings.length,

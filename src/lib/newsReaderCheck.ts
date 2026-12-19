@@ -16,7 +16,10 @@ const SITE = 'https://smarter.poker';
 const ARCHIVE = '/hub/news/archive';
 export const READER_ALERT_SOURCE = 'image-health-sweep';
 export const READER_ALERT_NAME = 'NewsPicturesNotLoading';
-const CONCURRENCY = 6;
+const CONCURRENCY = 12;
+const READER_PAGE_TIMEOUT_MS = 4_000;
+const READER_IMAGE_TIMEOUT_MS = 4_000;
+const READER_STORY_TIMEOUT_MS = 6_000;
 const MIN_PICTURES = 10;
 const MAX_FAILED_SHARE = 0.1;
 
@@ -43,7 +46,7 @@ export function newsPictureAddresses(html: string): string[] {
 }
 
 async function page(path: string): Promise<string> {
-  const response = await fetch(`${SITE}${path}`, { signal: AbortSignal.timeout(15_000) });
+  const response = await fetch(`${SITE}${path}`, { signal: AbortSignal.timeout(READER_PAGE_TIMEOUT_MS) });
   if (!response.ok) throw new Error(`${path} answered ${response.status}`);
   return response.text();
 }
@@ -64,7 +67,7 @@ export async function checkNewsPicturesAsReader(): Promise<ReaderCheck> {
       let status = 0;
       let picture = false;
       try {
-        const response = await fetch(`${SITE}${address}`, { signal: AbortSignal.timeout(20_000) });
+        const response = await fetch(`${SITE}${address}`, { signal: AbortSignal.timeout(READER_IMAGE_TIMEOUT_MS) });
         status = response.status;
         picture = response.ok && /^image\//i.test(response.headers.get('content-type') ?? '');
         await response.body?.cancel().catch(() => undefined);
@@ -172,7 +175,7 @@ export async function checkNewsStoriesAsReader(now = Date.now()): Promise<StoryC
   await Promise.all([...newest].map(async ([name, url]) => {
     try {
       const response = await fetch(`${SITE}/api/proxy?url=${encodeURIComponent(url)}`, {
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(READER_STORY_TIMEOUT_MS),
         headers: { Referer: `${SITE}/hub/article` },
       });
       await response.body?.cancel().catch(() => undefined);
