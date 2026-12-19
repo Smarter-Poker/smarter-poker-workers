@@ -52,7 +52,7 @@ describe('hand_history keyset pagination & SQL RPC detector law', () => {
     expect(chipDumpSrc).not.toMatch(/\.from\(\s*['"]hand_history['"]\s*\)/);
 
     const botTimingSrc = readFileSync(join(ROUTES_DIR, 'anti-cheat-bot-timing.ts'), 'utf8');
-    expect(botTimingSrc).toMatch(/\.rpc\(\s*['"]detect_bot_timing_v1['"]/);
+    expect(botTimingSrc).toMatch(/\.rpc\(\s*['"]detect_bot_timing_v2['"]/);
     expect(botTimingSrc).toMatch(/getSupabaseWithTimeout\(\s*RPC_DEADLINE_MS\s*\)/);
     expect(botTimingSrc).not.toMatch(/\.from\(\s*['"]hand_history['"]\s*\)/);
   });

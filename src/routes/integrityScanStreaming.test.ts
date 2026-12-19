@@ -26,9 +26,9 @@ vi.mock('../lib/scanWindow.js', () => ({
 }));
 
 interface RpcFixtureOpts {
-  rpcName: 'detect_chip_dump_v2' | 'detect_bot_timing_v1';
+  rpcName: 'detect_chip_dump_v2' | 'detect_bot_timing_v2';
   rpcRows?: object[];
-  /** The whole detect_chip_dump_v2 answer, when a test is about the receipt. */
+  /** The whole v2 receipt object, when a test is about the receipt. */
   rpcRun?: object | null;
   rpcError?: { message: string } | null;
   existing?: object[];
@@ -59,6 +59,20 @@ function rpcDbFixture(opts: RpcFixtureOpts) {
     }
     if (rpcError) {
       return Promise.resolve({ data: null, error: rpcError });
+    }
+    if (name === 'detect_bot_timing_v2') {
+      const hands = (rpcRows[0] as { hands_scanned?: number } | undefined)?.hands_scanned ?? 0;
+      return Promise.resolve({
+        data: rpcRun ?? {
+          hands_scanned: hands,
+          playable_hands: hands,
+          decisions_sampled: hands * 4,
+          users_evaluated: rpcRows.length,
+          truncated: false,
+          suspects: rpcRows,
+        },
+        error: null,
+      });
     }
     if (name === 'detect_chip_dump_v2') {
       const hands = (rpcRows[0] as { hands_scanned?: number } | undefined)?.hands_scanned ?? 0;
@@ -138,7 +152,7 @@ describe.each([
   [
     'bot timing',
     antiCheatBotTiming,
-    'detect_bot_timing_v1' as const,
+    'detect_bot_timing_v2' as const,
     1,
     BOT_TIMING_MAX_HANDS,
     BOT_TIMING_DEADLINE_MS,
@@ -561,5 +575,68 @@ describe('chip-dump says what it read and files only what a person can review', 
       hands_truncated: false,
       flags_written: 2,
     });
+  });
+});
+
+describe('bot-timing verifies its scan receipt and fails loudly on a blind scan', () => {
+  const baseRun = {
+    hands_scanned: 1200,
+    playable_hands: 1180,
+    decisions_sampled: 8400,
+    users_evaluated: 42,
+    truncated: false,
+    suspects: [] as object[],
+  };
+  const go = async (rpcRun: object | null) => {
+    const db = rpcDbFixture({ rpcName: 'detect_bot_timing_v2', rpcRun });
+    const c = makeContext();
+    await antiCheatBotTiming(c);
+    const [body, status] = vi.mocked(c.json).mock.calls[0] as unknown as [
+      Record<string, unknown>,
+      number?,
+    ];
+    return { db, body, status };
+  };
+
+  it('reports hands_scanned, decisions_sampled, and users_scanned when zero bots are flagged', async () => {
+    expect(BOT_TIMING_MAX_HANDS).toBeLessThanOrEqual(5_000);
+    const { body, status } = await go(baseRun);
+    expect(status).toBeUndefined();
+    expect(body).toMatchObject({
+      ok: true,
+      hands_scanned: 1200,
+      decisions_sampled: 8400,
+      users_scanned: 42,
+      flags_written: 0,
+    });
+  });
+
+  it.each([
+    ['missing receipt object', {}],
+    ['legacy bare array row shape', []],
+    ['playable hands with zero sampled turn decisions', { ...baseRun, decisions_sampled: 0 }],
+  ])('fails loudly with HTTP 500 on %s', async (_label, rpcRun) => {
+    const { body, status } = await go(rpcRun);
+    expect(status).toBe(500);
+    expect(body.ok).toBe(false);
+  });
+
+  it('flags medium/high/critical robotic variance tiers and ignores <200 samples or >=150ms stddev', async () => {
+    const { db, body } = await go({
+      ...baseRun,
+      suspects: [
+        { user_id: 'bot-med', sample_count: 240, mean_ms: 240, std_ms: 120 },
+        { user_id: 'bot-high', sample_count: 600, mean_ms: 240, std_ms: 85 },
+        { user_id: 'bot-crit', sample_count: 1100, mean_ms: 240, std_ms: 12 },
+        { user_id: 'short-sample', sample_count: 199, mean_ms: 240, std_ms: 10 },
+        { user_id: 'human-variance', sample_count: 900, mean_ms: 2800, std_ms: 150 },
+      ],
+    });
+    expect(body.ok).toBe(true);
+    expect(db.flags.map((f) => [(f as { player_id: string }).player_id, (f as { severity: string }).severity])).toEqual([
+      ['bot-med', 'medium'],
+      ['bot-high', 'high'],
+      ['bot-crit', 'critical'],
+    ]);
   });
 });
