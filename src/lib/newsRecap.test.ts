@@ -126,4 +126,11 @@ describe('writing recaps', () => {
     expect((await writeNewsRecaps()).errors[0]).toMatch(/503/);
     expect(state.updates).toEqual([]);
   });
+
+  it('stops cleanly without marking recap-skipped when the job deadline is already close', async () => {
+    const now = Date.now();
+    const res = await writeNewsRecaps(now, now + 5_000);
+    expect(res.written).toBe(0);
+    expect(state.updates).toEqual([]);
+  });
 });

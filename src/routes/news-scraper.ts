@@ -51,7 +51,7 @@ import { topicFromHeadline } from '../lib/newsTopics.js';
 import { sortStoriesByTopic } from '../lib/newsTopicSort.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
-import { RECAP_MAX_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
+import { RECAP_MIN_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
 import { checkNewsStoriesAsReader, reportAlertDelivery, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
 
 const CONFIG = {
@@ -1441,7 +1441,9 @@ export async function newsScraper(c: Context) {
         .catch(failed('summaries'))
         .then(async (report) => { await tellFollowers(); return report; }),
       checkQuietSources().catch(failed('quiet sources')),
-      Date.now() - startedAt + RECAP_MAX_MS < JOB_LIMIT_MS ? writeNewsRecaps().catch(failed('recaps')) : undefined,
+      Date.now() - startedAt + RECAP_MIN_MS < JOB_LIMIT_MS
+        ? writeNewsRecaps(Date.now(), startedAt + JOB_LIMIT_MS).catch(failed('recaps'))
+        : undefined,
       checkNewsStoriesAsReader()
         .then(async (check) => { await reportStoryCheck(check); return check; })
         .catch(failed('story check')),

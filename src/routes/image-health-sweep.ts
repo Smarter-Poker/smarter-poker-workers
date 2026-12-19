@@ -112,13 +112,14 @@ interface NewsRow {
   image_url: string | null;
   source_url: string | null;
   source_name: string | null;
+  social_post_id?: string | null;
 }
 
 async function sweepNews(report: SweepReport, deadline: number): Promise<boolean> {
   const supabase = getSupabase();
   const { data, error } = await supabase
     .from('poker_news')
-    .select('id, title, image_url, source_url, source_name')
+    .select('id, title, image_url, source_url, source_name, social_post_id')
     .eq('is_archived', false)
     .eq('is_published', true)
     .order('published_at', { ascending: false })
@@ -200,6 +201,15 @@ async function repairNewsPicture(row: NewsRow, report: Pick<SweepReport, 'news' 
     report.errors.push(`news image write: ${writeError.message}`);
     return;
   }
+  if (row.social_post_id) {
+    const { data: linkedPosts, error: linkedError } = await supabase
+      .from('social_posts')
+      .update({ media_urls: [next] })
+      .eq('id', row.social_post_id)
+      .select('id');
+    if (linkedError) report.errors.push(`feed post write: ${linkedError.message}`);
+    else report.news.feedPostsUpdated += Array.isArray(linkedPosts) ? linkedPosts.length : 0;
+  }
   if (row.source_url) {
     const { data: posts, error: postError } = await supabase
       .from('social_posts')
@@ -216,7 +226,7 @@ async function repairNewsPicture(row: NewsRow, report: Pick<SweepReport, 'news' 
 async function sweepNewsBacklog(report: Pick<SweepReport, 'news' | 'errors'>, deadline: number): Promise<boolean> {
   const { data, error, count } = await getSupabase()
     .from('poker_news')
-    .select('id, title, image_url, source_url, source_name', { count: 'exact' })
+    .select('id, title, image_url, source_url, source_name, social_post_id', { count: 'exact' })
     .eq('is_published', true)
     .or(`image_url.is.null,and(image_url.not.like.*/${NEWS_MIRROR_PREFIX}/*,image_url.not.like.*ytimg.com/*)`)
     .order('published_at', { ascending: false })

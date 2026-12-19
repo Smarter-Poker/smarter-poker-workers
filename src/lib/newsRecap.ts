@@ -28,6 +28,8 @@ const FETCH_TIMEOUT_MS = 12_000;
 const MODEL_TIMEOUT_MS = 20_000;
 /** Longest one story can take: one fetch, then twice a draft and its fact check, all stories side by side. */
 export const RECAP_MAX_MS = FETCH_TIMEOUT_MS + 4 * MODEL_TIMEOUT_MS;
+/** Enough room for one fetch, one draft and its fact check when scraping took longer than usual. */
+export const RECAP_MIN_MS = FETCH_TIMEOUT_MS + 28_000;
 const WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 const MIN_SOURCE_WORDS = 150;
 const MAX_SOURCE_CHARS = 9_000;
@@ -75,7 +77,7 @@ export function checkRecap(recap: string, title: string, source: string): string
   return null;
 }
 
-async function writeRecap(title: string, source: string, rejected: string | null): Promise<string> {
+async function writeRecap(title: string, source: string, rejected: string | null, timeoutMs = MODEL_TIMEOUT_MS): Promise<string> {
   const completion = await getGrokClient().chat.completions.create({
     model: MODEL,
     messages: [
@@ -108,7 +110,7 @@ async function writeRecap(title: string, source: string, rejected: string | null
     temperature: 0.4,
     // Without this the model thinks for longer than MODEL_TIMEOUT_MS and the story is lost (2026-12-18).
     reasoning_effort: 'low',
-  }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
+  }, { timeout: timeoutMs, maxRetries: 0 });
   let paragraphs: unknown;
   try {
     paragraphs = (JSON.parse(completion.choices[0]?.message?.content ?? '') as { paragraphs?: unknown }).paragraphs;
@@ -124,7 +126,7 @@ async function writeRecap(title: string, source: string, rejected: string | null
  * players the article lists as "among the first bustouts" were recapped as late ones, which
  * the first recap did. An answer that cannot be read counts as a refusal.
  */
-async function unsupportedClaim(recap: string, source: string): Promise<string | null> {
+async function unsupportedClaim(recap: string, source: string, timeoutMs = MODEL_TIMEOUT_MS): Promise<string | null> {
   const completion = await getGrokClient().chat.completions.create({
     model: MODEL,
     messages: [
@@ -143,7 +145,7 @@ async function unsupportedClaim(recap: string, source: string): Promise<string |
     max_tokens: 2_000,
     temperature: 0,
     reasoning_effort: 'low',
-  }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
+  }, { timeout: timeoutMs, maxRetries: 0 });
   try {
     const { unsupported } = JSON.parse(completion.choices[0]?.message?.content ?? '') as { unsupported?: unknown };
     if (!Array.isArray(unsupported)) return 'fact check unreadable';
@@ -167,14 +169,14 @@ interface Story {
   tags: string[] | null;
 }
 
-async function fetchStory(url: string): Promise<{ status: number; html: string }> {
-  const response = await guardedFetch(url, { 'User-Agent': 'SmarterPokerNews/1.0 (+https://smarter.poker)', Accept: 'text/html' }, FETCH_TIMEOUT_MS);
+async function fetchStory(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<{ status: number; html: string }> {
+  const response = await guardedFetch(url, { 'User-Agent': 'SmarterPokerNews/1.0 (+https://smarter.poker)', Accept: 'text/html' }, timeoutMs);
   if (!response) return { status: 0, html: '' };
   return { status: response.status, html: response.ok ? await response.text() : '' };
 }
 
-/** Writes recaps for the newest stories that have none. */
-export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
+/** Writes recaps for the newest stories that have none, bounded by `deadline`. */
+export async function writeNewsRecaps(now = Date.now(), deadline = now + RECAP_MAX_MS): Promise<RecapRun> {
   const run: RecapRun = { tried: 0, written: 0, skipped: [], errors: [] };
   if (!getOptionalGrokApiKey()) {
     run.errors.push('XAI_API_KEY not set');
@@ -212,7 +214,9 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
       if (tagError) run.errors.push(`skip: ${tagError.message}`);
     };
     try {
-      const { status, html } = await fetchStory(story.source_url);
+      const remaining = () => deadline - Date.now();
+      if (remaining() < 20_000) return undefined;
+      const { status, html } = await fetchStory(story.source_url, Math.min(FETCH_TIMEOUT_MS, Math.max(4_000, remaining() - 16_000)));
       if (!html) {
         // The publisher saying no, or the story gone. Anything else may pass; the next run tries again.
         if ([401, 403, 404, 410, 451].includes(status)) return await skip(`publisher answered ${status}`);
@@ -226,8 +230,10 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
 
       let problem: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
-        const recap = await writeRecap(story.title, source, problem);
-        problem = checkRecap(recap, story.title, source) ?? await unsupportedClaim(recap, source);
+        if (attempt > 0 && remaining() < 16_000) return undefined;
+        const callBudget = () => Math.min(MODEL_TIMEOUT_MS, Math.max(5_000, remaining() - 1_500));
+        const recap = await writeRecap(story.title, source, problem, callBudget());
+        problem = checkRecap(recap, story.title, source) ?? await unsupportedClaim(recap, source, callBudget());
         if (problem) continue;
         const { error: saveError } = await supabase
           .from('poker_news')

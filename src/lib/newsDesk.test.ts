@@ -142,8 +142,15 @@ describe('writeSummary', () => {
 
 describe('the news desk stays wired in', () => {
   const scraper = readFileSync(new URL('../routes/news-scraper.ts', import.meta.url), 'utf8');
+  const pokerNewsCron = readFileSync(new URL('../routes/poker-news.ts', import.meta.url), 'utf8');
   const sweep = readFileSync(new URL('../routes/image-health-sweep.ts', import.meta.url), 'utf8');
-  it('never lets the database invent a read time for a new story', () => expect(scraper).toMatch(/read_time: null,/));
+  it('never lets the database invent a read time or raw RSS summary in either news importer', () => {
+    expect(scraper).toMatch(/read_time: null,/);
+    expect(pokerNewsCron).toMatch(/read_time: null,/);
+    expect(pokerNewsCron).toMatch(/summary: null,/);
+    expect(pokerNewsCron).toContain('topicFromHeadline(');
+    expect(pokerNewsCron).toContain('mirrorNewsImage(');
+  });
   it('asks whether a story needs a person before writing about it', () => expect(readFileSync(new URL('./newsSummaries.ts', import.meta.url), 'utf8')).toMatch(/heldBack = needsAPerson\(row\.title, article\);\s*if \(canWrite && !heldBack\)/));
   it('gives a story its own topic, not its source\'s', () => expect(scraper).toContain('category: topicFromHeadline(article.title, article.source.category)'));
   it('runs summaries, the quiet check and alerts on every turn', () => {
