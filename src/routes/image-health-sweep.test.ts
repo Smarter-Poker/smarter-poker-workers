@@ -145,6 +145,16 @@ describe('nightly image and link sweep', () => {
     expect(report.news.mirrored).toBe(4); // cp, stock, old, real
   });
 
+  it('also updates social_posts linked directly by poker_news.social_post_id', async () => {
+    db.tables.poker_news = [
+      { id: 'sitbon', title: 'Sitbon wins', image_url: CP_IMG, source_url: 'https://www.pokernews.com/news/sitbon.htm', social_post_id: 'sys-post-1', is_archived: false, is_published: true },
+    ];
+    await runImageHealthSweep();
+    const write = newsImageWrite('sitbon');
+    const byId = db.writes.find((w) => w.table === 'social_posts' && w.filters.some(([k, v]) => k === 'id' && v === 'sys-post-1'));
+    expect(byId?.patch).toEqual({ media_urls: [write?.patch.image_url] });
+  });
+
   it('copies the pictures of archived stories, which the page still shows', async () => {
     const report = await runImageHealthSweep();
     expect(isMirroredNewsImage(newsImageWrite('old')?.patch.image_url as string)).toBe(true);

@@ -146,7 +146,7 @@ export async function writeSummary(title: string, article: string): Promise<Writ
     const names = (Array.isArray(parsed.names) ? parsed.names : [])
       .filter((n): n is string => typeof n === 'string')
       .map((n) => n.replace(/\s+/g, ' ').trim())
-      .filter((n) => n.length >= 3 && n.length <= 60 && ![TIMED_TAG, NO_SUMMARY_TAG].includes(n.toLowerCase()) && haystack.includes(n.toLowerCase()));
+      .filter((n) => n.length >= 3 && n.length <= 60 && ![TIMED_TAG, NO_SUMMARY_TAG, 'recap-skipped'].includes(n.toLowerCase()) && haystack.includes(n.toLowerCase()));
     return { summary, topic: isNewsTopic(parsed.topic) ? parsed.topic : null, names: [...new Set(names)].slice(0, 6) };
   }
   return null;
