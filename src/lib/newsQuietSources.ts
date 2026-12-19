@@ -5,8 +5,7 @@
  * run succeeds, finds nothing, and reports success. Its box simply ages. The
  * limits are each source's longest real gap over the 60 days to 2026-12-18
  * (36, 112, 42, 78, 220 and 158 hours) with room added. PokerStars Blog is
- * left out: its story pages were recorded as retired in World Hub #4329, so
- * its silence is not news.
+ * left out: it redirects US visitors to fanduel.com and is no longer imported.
  */
 import { operationalEventKey, recordOperationalAlert } from './operationalAlerts.js';
 import { resolveOpenOperationalAlerts } from './operationalAlertResolution.js';

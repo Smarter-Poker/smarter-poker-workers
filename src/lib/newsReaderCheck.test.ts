@@ -9,7 +9,17 @@ vi.mock('./operationalAlertResolution.js', () => ({
   resolveOpenOperationalAlerts: vi.fn(async () => { calls.resolved += 1; return {}; }),
 }));
 
-import { checkNewsPicturesAsReader, newsPictureAddresses, reportReaderCheck } from './newsReaderCheck.js';
+const stories = vi.hoisted(() => ({ rows: [] as Array<Record<string, string>> }));
+vi.mock('./supabase.js', () => ({
+  getSupabase: () => ({ from: () => {
+    const q: Record<string, unknown> = {};
+    for (const m of ['select', 'eq', 'gte', 'order']) q[m] = () => q;
+    q.limit = async () => ({ data: stories.rows, error: null });
+    return q;
+  } }),
+}));
+
+import { checkNewsPicturesAsReader, checkNewsStoriesAsReader, newsPictureAddresses, reportReaderCheck, reportStoryCheck } from './newsReaderCheck.js';
 
 const img = (n: string) => `<img alt="x" src="/api/news/image?u=https%3A%2F%2Fpnimg.net%2F${n}.jpg&amp;w=640" width="320">`;
 const many = (tag: string, count: number) => Array.from({ length: count }, (_, i) => img(`${tag}${i}`)).join('');
@@ -66,5 +76,30 @@ describe('news pictures, checked as a reader', () => {
     expect((await checkNewsPicturesAsReader()).healthy).toBe(true);
     vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>no pictures</html>')));
     expect((await checkNewsPicturesAsReader()).healthy).toBe(false);
+  });
+});
+
+describe('news stories, opened as a reader', () => {
+  const rows = [
+    { source_name: 'PokerNews', source_url: 'https://pokernews.com/new' },
+    { source_name: 'PokerNews', source_url: 'https://pokernews.com/old' },
+    { source_name: 'Blocked Blog', source_url: 'https://blocked.example/x' },
+  ];
+  it('opens the newest story per publisher and names the broken one', async () => {
+    stories.rows = rows;
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => (url.includes('blocked')
+      ? new Response('{}', { status: 403 })
+      : new Response('<html>', { headers: { 'x-proxy-success': 'true' } }))));
+    const check = await checkNewsStoriesAsReader();
+    expect(check).toEqual({ checked: 2, broken: ['Blocked Blog: 403 https://blocked.example/x'] });
+    await reportStoryCheck(check);
+    expect(calls.fired[0]).toMatchObject({ alertname: 'NewsStoriesNotOpening', status: 'firing' });
+  });
+  it('treats the reader\'s "blocked" page as broken, and clears the alert when all open', async () => {
+    stories.rows = rows.slice(0, 1);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>blocked</html>')));
+    expect((await checkNewsStoriesAsReader()).broken).toHaveLength(1);
+    await reportStoryCheck({ checked: 1, broken: [] });
+    expect(calls.resolved).toBe(1);
   });
 });
