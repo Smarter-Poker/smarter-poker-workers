@@ -48,6 +48,7 @@ import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js'
 import { checkQuietSources, type QuietSource } from '../lib/newsQuietSources.js';
 import { summariseRecentStories, type SummaryReport } from '../lib/newsSummaries.js';
 import { topicFromHeadline } from '../lib/newsTopics.js';
+import { sortStoriesByTopic } from '../lib/newsTopicSort.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
 import { RECAP_MAX_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
@@ -1342,6 +1343,7 @@ export async function newsScraper(c: Context) {
     imageBacklog?: { checked: number; left: number; errors: string[] };
     summaries?: SummaryReport;
     quietSources?: QuietSource[];
+    relabelled?: number;
     alerts?: string;
     errors: string[];
   } = {
@@ -1433,7 +1435,7 @@ export async function newsScraper(c: Context) {
       results.errors.push(`${what}: ${error instanceof Error ? error.message : String(error)}`);
       return undefined;
     };
-    const [backlog, summaries, quiet, recaps, storyCheck] = await Promise.all([
+    const [backlog, summaries, quiet, recaps, storyCheck, relabelled] = await Promise.all([
       copyNewsBacklog(BACKLOG_TURN_MS).catch(failed('image backlog')),
       summariseRecentStories(Date.now() + SUMMARY_TURN_MS)
         .catch(failed('summaries'))
@@ -1443,9 +1445,11 @@ export async function newsScraper(c: Context) {
       checkNewsStoriesAsReader()
         .then(async (check) => { await reportStoryCheck(check); return check; })
         .catch(failed('story check')),
+      sortStoriesByTopic().catch(failed('topic sort')),
     ]);
     results.imageBacklog = backlog;
     results.summaries = summaries;
+    results.relabelled = relabelled;
     results.quietSources = quiet;
     results.recaps = recaps;
     results.storyCheck = storyCheck;
