@@ -50,6 +50,7 @@ import { getSupabase } from '../lib/supabase.js';
 import {
   guardedFetch,
   isMirroredNewsImage,
+  isRemovedNewsImage,
   isOwnStorageUrl,
   isPublicHttpsUrl,
   mirrorNewsImage,
@@ -164,6 +165,7 @@ async function copiedFromArticle(row: NewsRow): Promise<string | null> {
 
 /** Moves one story's picture onto our storage, or replaces it if it is broken. */
 async function repairNewsPicture(row: NewsRow, report: Pick<SweepReport, 'news' | 'errors'>): Promise<void> {
+  if (isRemovedNewsImage(row.image_url)) return;
   const supabase = getSupabase();
   const stock = Boolean(row.image_url && isStockPicture(row.image_url));
   let next: string | null = null;

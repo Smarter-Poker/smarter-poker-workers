@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { inPool } from './workPool.js';
 import { topicFromHeadline } from './newsTopics.js';
 import { QUIET_LIMIT_HOURS, quietSources } from './newsQuietSources.js';
+import { isRemovedNewsImage } from './newsImageMirror.js';
 import { articleText, measuredMinutes, summaryProblem, writeSummary } from './newsSummaries.js';
 
 const create = vi.hoisted(() => vi.fn());
@@ -118,6 +119,16 @@ describe('the news desk stays wired in', () => {
   it('watches every source it scrapes, except the retired one', () => {
     const names = [...scraper.slice(scraper.indexOf('const NEWS_SOURCES'), scraper.indexOf('KEYWORD_IMAGES')).matchAll(/name: '([^']+)'/g)].map((m) => m[1]);
     expect(names.filter((n) => n !== 'PokerStars Blog').sort()).toEqual(Object.keys(QUIET_LIMIT_HOURS).sort());
+  });
+  it('never brings back a picture taken down on request', () => {
+    const copy = 'https://k.supabase.co/storage/v1/object/public/images/news-mirror/pnimg.net/' + 'a'.repeat(32);
+    expect(isRemovedNewsImage(`${copy}?removed=1`)).toBe(true);
+    expect(isRemovedNewsImage(copy)).toBe(false);
+    expect(isRemovedNewsImage('https://pnimg.net/a.jpg?removed=1')).toBe(false);
+    expect(sweep).toMatch(/async function repairNewsPicture[^{]*\{\s*if \(isRemovedNewsImage\(row\.image_url\)\) return;/);
+    const mirror = readFileSync(new URL('./newsImageMirror.ts', import.meta.url), 'utf8');
+    expect(mirror).toContain('upsert: false');
+    expect(mirror).not.toContain('upsert: true');
   });
   it('copies pictures through the pool, never in waiting batches', () => {
     expect(sweep).toContain('inPool(rows, BACKLOG_CONCURRENCY');
