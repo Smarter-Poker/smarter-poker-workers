@@ -50,7 +50,9 @@ const MIN_LOSS_RATIO = 0.8;
 const MIN_NET_CHIPS = 5000;
 const MIN_NET_BIG_BLINDS = 100;
 const FLAG_TYPE = 'collusion';
-export const MAX_SCAN_HANDS = 10_000;
+export const MAX_SCAN_HANDS = 2_000;
+export const MAX_CATCHUP_PASSES = 10;
+export const CATCHUP_RESERVE_MS = 20_000;
 export const DEADLINE_MS = 90_000;
 /** Above detect_chip_dump_v2's own statement_timeout ('10s'), so Postgres answers first. */
 export const RPC_DEADLINE_MS = 35_000;
@@ -127,41 +129,78 @@ export async function antiCheatChipDump(c: Context) {
 
   let run: Partial<ChipDumpRun> = {};
   let deadlineHit = false;
-  try {
-    const remainingForRpc = Math.max(0, deadlineAt - Date.now());
-    const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
-    const { data, error: rpcErr } = await withDeadline(
-      rpcClient.rpc('detect_chip_dump_v2', {
-        p_since: since,
-        p_until: until,
-        p_max_hands: MAX_SCAN_HANDS,
-      } as Record<string, unknown>),
-      Math.min(RPC_DEADLINE_MS, remainingForRpc),
-      'detect_chip_dump_v2 RPC',
-    );
-    if (rpcErr) {
-      result.errors.push(`detect_chip_dump_v2: ${rpcErr.message}`);
-      return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+  let totalHandsScanned = 0;
+  let totalHandsReconciled = 0;
+  let hasHandsReconciled = false;
+  let totalChipsInvested = 0;
+  let hasChipsInvested = false;
+  let firstScannedFrom: string | null = null;
+  let passes = 0;
+
+  while (passes < MAX_CATCHUP_PASSES) {
+    if (passes > 0 && deadlineAt - Date.now() < CATCHUP_RESERVE_MS) {
+      break;
     }
-    run = (data ?? {}) as Partial<ChipDumpRun>;
-    if (Date.now() >= deadlineAt) deadlineHit = true;
-  } catch (err) {
-    result.errors.push(
-      `detect_chip_dump_v2: ${err instanceof Error ? err.message : 'rpc failed'}`,
-    );
-    return c.json({ ok: false, started_at: startedAt, ...result }, 500);
+    let step: Partial<ChipDumpRun> = {};
+    try {
+      const remainingForRpc = Math.max(0, deadlineAt - Date.now());
+      const rpcClient = getSupabaseWithTimeout(RPC_DEADLINE_MS);
+      const { data, error: rpcErr } = await withDeadline(
+        rpcClient.rpc('detect_chip_dump_v2', {
+          p_since: since,
+          p_until: until,
+          p_max_hands: MAX_SCAN_HANDS,
+        } as Record<string, unknown>),
+        Math.min(RPC_DEADLINE_MS, remainingForRpc),
+        'detect_chip_dump_v2 RPC',
+      );
+      if (rpcErr) {
+        result.errors.push(`detect_chip_dump_v2: ${rpcErr.message}`);
+        return c.json({ ok: false, started_at: startedAt, passes_completed: passes, ...result }, 500);
+      }
+      step = (data ?? {}) as Partial<ChipDumpRun>;
+      if (Date.now() >= deadlineAt) deadlineHit = true;
+    } catch (err) {
+      result.errors.push(
+        `detect_chip_dump_v2: ${err instanceof Error ? err.message : 'rpc failed'}`,
+      );
+      return c.json({ ok: false, started_at: startedAt, passes_completed: passes, ...result }, 500);
+    }
+
+    // "I could not tell" is never a clean run.
+    if (typeof step.hands_scanned !== 'number' || !Array.isArray(step.pairs)) {
+      result.errors.push('detect_chip_dump_v2: no scan receipt returned');
+      return c.json({ ok: false, started_at: startedAt, passes_completed: passes, ...result }, 500);
+    }
+    if (step.hands_scanned > 0 && !(Number(step.chips_invested) > 0)) {
+      result.errors.push(`detect_chip_dump_v2: ${step.hands_scanned} hands scanned, no invested chips found`);
+      return c.json(
+        { ok: false, started_at: startedAt, hands_scanned: totalHandsScanned + step.hands_scanned, ...result },
+        500,
+      );
+    }
+
+    passes += 1;
+    run = step;
+    totalHandsScanned += step.hands_scanned;
+    if (typeof step.hands_reconciled === 'number') {
+      totalHandsReconciled += step.hands_reconciled;
+      hasHandsReconciled = true;
+    }
+    if (typeof step.chips_invested === 'number') {
+      totalChipsInvested += step.chips_invested;
+      hasChipsInvested = true;
+    }
+    if (firstScannedFrom === null && typeof step.scanned_from === 'string') {
+      firstScannedFrom = step.scanned_from;
+    }
+
+    if (deadlineHit || step.catching_up !== true || step.hands_scanned === 0) {
+      break;
+    }
   }
 
-  // "I could not tell" is never a clean run.
-  if (typeof run.hands_scanned !== 'number' || !Array.isArray(run.pairs)) {
-    result.errors.push('detect_chip_dump_v2: no scan receipt returned');
-    return c.json({ ok: false, started_at: startedAt, ...result }, 500);
-  }
-  const handsScanned = run.hands_scanned;
-  if (handsScanned > 0 && !(Number(run.chips_invested) > 0)) {
-    result.errors.push(`detect_chip_dump_v2: ${handsScanned} hands scanned, no invested chips found`);
-    return c.json({ ok: false, started_at: startedAt, hands_scanned: handsScanned, ...result }, 500);
-  }
+  const handsScanned = totalHandsScanned;
   // The rolling window is short of 24 hours only while the rollup is new or
   // catching up; an operator asking for a past window must not read a gap as clean.
   if (scanWindow.overridden && run.window_fully_covered !== true) {
@@ -332,10 +371,11 @@ export async function antiCheatChipDump(c: Context) {
     },
     window_overridden: scanWindow.overridden,
     hands_scanned: handsScanned,
-    hands_reconciled: run.hands_reconciled ?? null,
-    chips_invested: run.chips_invested ?? null,
-    scanned_from: run.scanned_from ?? null,
+    hands_reconciled: hasHandsReconciled ? totalHandsReconciled : (run.hands_reconciled ?? null),
+    chips_invested: hasChipsInvested ? totalChipsInvested : (run.chips_invested ?? null),
+    scanned_from: firstScannedFrom ?? run.scanned_from ?? null,
     scanned_through: run.scanned_through ?? null,
+    passes_completed: passes,
     hands_truncated: run.catching_up ?? false,
     deadline_hit: deadlineHit,
     duration_ms: Date.now() - startedMs,
