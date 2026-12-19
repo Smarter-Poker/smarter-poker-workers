@@ -499,6 +499,83 @@ describe('chip-dump says what it read and files only what a person can review', 
     });
     expect(db.flags).toEqual([]);
   });
+
+  it('bounds per-RPC p_max_hands <= 2500 (so 10s Postgres statement_timeout never cancels catch-up) and loops across catching_up passes', async () => {
+    expect(CHIP_DUMP_MAX_HANDS).toBeLessThanOrEqual(2_500);
+    const steps = [
+      {
+        ...run,
+        hands_scanned: 2_000,
+        hands_reconciled: 1_998,
+        chips_invested: 42_000,
+        scanned_from: '2026-12-18T16:42:46Z',
+        scanned_through: '2026-12-18T19:10:00Z',
+        catching_up: true,
+        window_fully_covered: false,
+        pairs: [],
+      },
+      {
+        ...run,
+        hands_scanned: 2_000,
+        hands_reconciled: 2_000,
+        chips_invested: 48_000,
+        scanned_from: '2026-12-18T19:10:00Z',
+        scanned_through: '2026-12-18T22:00:00Z',
+        catching_up: true,
+        window_fully_covered: false,
+        pairs: [],
+      },
+      {
+        ...run,
+        hands_scanned: 1_216,
+        hands_reconciled: 1_216,
+        chips_invested: 31_500,
+        scanned_from: '2026-12-18T22:00:00Z',
+        scanned_through: '2026-12-19T04:58:00Z',
+        catching_up: false,
+        window_fully_covered: true,
+        pairs: [pair],
+      },
+    ];
+    let idx = 0;
+    const client = {
+      rpc: vi.fn(async (_name: string, params: Record<string, unknown>) => {
+        expect(params.p_max_hands).toBe(CHIP_DUMP_MAX_HANDS);
+        const data = steps[idx];
+        idx += 1;
+        return { data, error: null };
+      }),
+      from: (table: string) => {
+        const q: Record<string, unknown> = {};
+        for (const m of ['select', 'eq', 'in', 'gte', 'lt', 'lte', 'not', 'or', 'order']) {
+          q[m] = () => q;
+        }
+        q.then = (resolve: (v: unknown) => unknown) => Promise.resolve(resolve({ data: [], error: null }));
+        q.insert = async () => ({ error: null });
+        if (table === 'hand_history') throw new Error('forbidden');
+        return q;
+      },
+    } as unknown as ReturnType<typeof getSupabase>;
+    vi.mocked(getSupabase).mockReturnValue(client);
+    vi.mocked(getSupabaseWithTimeout).mockReturnValue(client);
+
+    const c = makeContext();
+    await antiCheatChipDump(c);
+    const [body, status] = vi.mocked(c.json).mock.calls[0] as unknown as [Record<string, unknown>, number?];
+    expect(status).toBeUndefined();
+    expect(idx).toBe(3);
+    expect(body).toMatchObject({
+      ok: true,
+      hands_scanned: 5_216,
+      hands_reconciled: 5_214,
+      chips_invested: 121_500,
+      scanned_from: '2026-12-18T16:42:46Z',
+      scanned_through: '2026-12-19T04:58:00Z',
+      passes_completed: 3,
+      hands_truncated: false,
+      flags_written: 2,
+    });
+  });
 });
 
 describe('bot-timing verifies its scan receipt and fails loudly on a blind scan', () => {
