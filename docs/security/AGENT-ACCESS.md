@@ -19,7 +19,7 @@ from. This document changes no token and no repository setting.
 | Vercel MCP and `VERCEL_TOKEN` | agent sessions, workflows | deployments, env vars, project pause, firewall |
 | Hetzner SSH: `ca-engine`, `ca-backup` aliases (Mac `~/.ssh/config`), `HETZNER_SSH_PRIVATE_KEY`, `CA_ORIGIN_SSH_KEY`, `CA_RECORD_GATEWAY_SSH_KEY`, `WORKERS_SSH_PRIVATE_KEY`, `OPENCLAW_SSH_PRIVATE_KEY`, `YT_WORKER_SSH_PRIVATE_KEY`, `DEPLOY_MONITOR_WORKERS_SSH_KEY` | Mac sessions and workflows | root-level shell on the engine, Backup, static origin, workers and Open Claw hosts |
 | `CRON_SECRET`, `INTERNAL_API_KEY`, `ADMIN_SECRET` / `ADMIN_ROUTE_SECRET` | Vercel, Open Claw VM, engine and workers hosts | machine doors of the scheduled and internal routes |
-| Provider keys (Stripe, Prelude SMS, OpenAI, YouTube, RevenueCat, Capgo) | Vercel envs and repository secrets | payments, verification texts, paid APIs |
+| Provider keys (Stripe, Twilio SMS, OpenAI, YouTube, RevenueCat, Capgo) | Vercel envs and repository secrets | payments, verification texts, paid APIs |
 | Probe and QA identities (`PROBE_*`, `TEST_USER_*`, `SP_EMAIL`/`SP_PASS`, `*_QA_PASSWORD`) | repository secrets, Vercel | a signed-in non-owner account each |
 
 ## Recommended scoping per lane (not applied here)
