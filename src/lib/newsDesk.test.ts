@@ -4,7 +4,7 @@ import { inPool } from './workPool.js';
 import { topicFromHeadline } from './newsTopics.js';
 import { QUIET_LIMIT_HOURS, quietSources } from './newsQuietSources.js';
 import { isRemovedNewsImage } from './newsImageMirror.js';
-import { articleText, measuredMinutes, summaryProblem, writeSummary } from './newsSummaries.js';
+import { articleText, measuredMinutes, needsAPerson, summaryProblem, writeSummary } from './newsSummaries.js';
 
 const create = vi.hoisted(() => vi.fn());
 vi.mock('./grok.js', () => ({ getGrokClient: () => ({ chat: { completions: { create } } }), getOptionalGrokApiKey: () => 'x' }));
@@ -83,6 +83,18 @@ describe('summaryProblem', () => {
   it('passes our own words with the article\'s figures', () => expect(summaryProblem(good, ARTICLE, 'Foxen Wins')).toBeNull());
   it('refuses an invented figure', () => expect(summaryProblem(good.replace('1,204', '1,304'), ARTICLE, 'Foxen Wins')).toMatch(/number not in the article: 1304/));
   it('refuses the publisher\'s own sentence', () => expect(summaryProblem(`The field of 1,204 players had been cut to seven over five days of play. ${good}`, ARTICLE, 't')).toBe('copied wording'));
+  it('refuses a misspelled name and unreadable money', () => {
+    expect(summaryProblem(good.replace('beat Eychenne', 'beat Eychene'), ARTICLE, 'Foxen Wins')).toBe('name not in the article: Eychene');
+    expect(summaryProblem(good.replace('$8,000,000', '8000000 dollars'), ARTICLE, 'Foxen Wins')).toMatch(/money/);
+    expect(summaryProblem(good.replace("beat Eychenne", "beat Eychenne's stack"), ARTICLE, 'Foxen Wins')).toBeNull();
+  });
+  it.each([
+    ['Did Robbi Cheat? What to Expect from the Documentary', true],
+    ['Three UFC Fighters Indicted In Match Fixing Scheme', true],
+    ["'I'm done' - Kabrhel accuses Negreanu of trying to get him banned from WSOP", true],
+    ['Alex Foxen Wins WSOP Paradise Super Main Event For $8 Million', false],
+    ['First Legal Poker Room in New York City History Opens to Packed House', false],
+  ])('writes nothing about a story that could harm someone: %s', (title, held) => expect(needsAPerson(title, '')).toBe(held));
   it('refuses one sentence, links and talk about itself', () => {
     expect(summaryProblem(`${good.split('. ')[0]} after a long final day at the resort tables.`, ARTICLE, 't')).toBe('sentences');
     expect(summaryProblem(`${good} See https://x.com now.`, ARTICLE, 't')).toBe('wording');
@@ -110,6 +122,7 @@ describe('the news desk stays wired in', () => {
   const scraper = readFileSync(new URL('../routes/news-scraper.ts', import.meta.url), 'utf8');
   const sweep = readFileSync(new URL('../routes/image-health-sweep.ts', import.meta.url), 'utf8');
   it('never lets the database invent a read time for a new story', () => expect(scraper).toMatch(/read_time: null,/));
+  it('asks whether a story needs a person before writing about it', () => expect(readFileSync(new URL('./newsSummaries.ts', import.meta.url), 'utf8')).toMatch(/heldBack = needsAPerson\(row\.title, article\);\s*if \(canWrite && !heldBack\)/));
   it('gives a story its own topic, not its source\'s', () => expect(scraper).toContain('category: topicFromHeadline(article.title, article.source.category)'));
   it('runs summaries, the quiet check and alerts on every turn', () => {
     expect(scraper).toContain('summariseRecentStories(');
