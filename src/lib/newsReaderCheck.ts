@@ -10,6 +10,7 @@
  */
 import { operationalEventKey, recordOperationalAlert } from './operationalAlerts.js';
 import { resolveOpenOperationalAlerts } from './operationalAlertResolution.js';
+import { getSupabase } from './supabase.js';
 
 const SITE = 'https://smarter.poker';
 const ARCHIVE = '/hub/news/archive';
@@ -106,6 +107,75 @@ export async function reportReaderCheck(check: ReaderCheck, now = new Date()): P
       summary: `${check.failed} of ${check.checked} news pictures do not load for readers (${check.refused} refused by our own site)`,
       ...check,
       runbook: 'World Hub: pages/api/news/image.js and newsImageUrl() in src/lib/security/imageHosts.js',
+    },
+  });
+}
+
+export const STORY_ALERT_SOURCE = 'news-scraper';
+export const STORY_ALERT_NAME = 'NewsStoriesNotOpening';
+
+export interface StoryCheck {
+  checked: number;
+  /** Publishers whose newest story a visitor cannot open, with the reason. */
+  broken: string[];
+}
+
+/**
+ * Opens the newest story of every current publisher through the site's own
+ * reader, from where the site runs (the United States). PokerStars Blog loaded
+ * for this worker in Europe while its stories sent every US visitor to another
+ * company's site, and nothing here could see it (2026-12-18).
+ */
+export async function checkNewsStoriesAsReader(now = Date.now()): Promise<StoryCheck> {
+  const { data, error } = await getSupabase()
+    .from('poker_news')
+    .select('source_name, source_url')
+    .eq('is_published', true)
+    .gte('published_at', new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString())
+    .order('published_at', { ascending: false })
+    .limit(200);
+  if (error) throw new Error(`stories could not be read: ${error.message}`);
+  const newest = new Map<string, string>();
+  for (const row of (data ?? []) as Array<{ source_name: string; source_url: string }>) {
+    if (/^https?:/i.test(row.source_url) && !newest.has(row.source_name)) newest.set(row.source_name, row.source_url);
+  }
+  const broken: string[] = [];
+  await Promise.all([...newest].map(async ([name, url]) => {
+    try {
+      const response = await fetch(`${SITE}/api/proxy?url=${encodeURIComponent(url)}`, {
+        signal: AbortSignal.timeout(20_000),
+        headers: { Referer: `${SITE}/hub/article` },
+      });
+      await response.body?.cancel().catch(() => undefined);
+      // The header is absent when the reader served its "blocked" page instead of the story.
+      if (!response.ok || response.headers.get('x-proxy-success') !== 'true') broken.push(`${name}: ${response.status} ${url}`);
+    } catch (err) {
+      broken.push(`${name}: ${err instanceof Error ? err.name : 'error'} ${url}`);
+    }
+  }));
+  return { checked: newest.size, broken };
+}
+
+/** One Production Alert per day while a publisher is broken; cleared once all open. */
+export async function reportStoryCheck(check: StoryCheck, now = new Date()): Promise<void> {
+  if (check.broken.length === 0) {
+    await resolveOpenOperationalAlerts({
+      source: STORY_ALERT_SOURCE,
+      alertnames: [STORY_ALERT_NAME],
+      buildPayload: () => ({ summary: `News stories open again: ${check.checked} publishers checked` }),
+    });
+    return;
+  }
+  await recordOperationalAlert({
+    source: STORY_ALERT_SOURCE,
+    eventKey: operationalEventKey(STORY_ALERT_NAME, now.toISOString().slice(0, 10)),
+    alertname: STORY_ALERT_NAME,
+    status: 'firing',
+    severity: 'warning',
+    payload: {
+      summary: `The newest story from ${check.broken.length} of ${check.checked} news publishers does not open for readers`,
+      ...check,
+      runbook: 'World Hub: pages/api/proxy.js and src/lib/news/storyLinks.mjs. If the publisher blocks US visitors, remove it from NEWS_SOURCES in workers src/routes/news-scraper.ts.',
     },
   });
 }

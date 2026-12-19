@@ -3,8 +3,8 @@
  *
  * Ported from pages/api/cron/news-scraper.js (1420 lines).
  *
- * Every 2 hours: pulls 7 sources (PokerNews/MSPT/CardPlayer/WSOP/
- * Poker.org/Pokerfuse/PokerStars Blog) in parallel via Promise.allSettled; saves new
+ * Every 2 hours: pulls 6 sources (PokerNews/MSPT/CardPlayer/WSOP/
+ * Poker.org/Pokerfuse) in parallel via Promise.allSettled; saves new
  * articles to poker_news (upsert on source_url, ignoreDuplicates=true);
  * mirror-posts each new article to social_posts as the news-poster
  * account. Archives poker_news rows older than RETENTION_DAYS=3.
@@ -47,6 +47,8 @@ import { getSupabase } from '../lib/supabase.js';
 import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
+import { RECAP_MAX_MS, writeNewsRecaps, type RecapRun } from '../lib/newsRecap.js';
+import { checkNewsStoriesAsReader, reportStoryCheck, type StoryCheck } from '../lib/newsReaderCheck.js';
 
 const CONFIG = {
   MAX_ARTICLES_PER_SOURCE: 5,
@@ -141,15 +143,8 @@ const NEWS_SOURCES: NewsSource[] = [
     icon: '🔥',
     category: 'industry',
   },
-  {
-    box: 7,
-    name: 'PokerStars Blog',
-    type: 'scrape',
-    url: 'https://www.pokerstarsblog.com/',
-    baseUrl: 'https://www.pokerstarsblog.com',
-    icon: '♠️',
-    category: 'news',
-  },
+  // PokerStars Blog was box 7 until 2026-12-18. It loads for this worker in Europe, but sends
+  // visitors in the United States to fanduel.com, so none of our readers could open its stories.
 ];
 
 // ── Contextual fallback images (Pexels) ────────────────────────────────────
@@ -821,39 +816,6 @@ async function scrapePokerfuse(html: string, source: NewsSource): Promise<Articl
   return articles;
 }
 
-/**
- * PokerStars exposes current editorial cards in its public homepage HTML but
- * no working RSS endpoint. Parse only /poker/learn/news/ cards and their own
- * data-src artwork; navigation, promotional and account links are ignored.
- */
-export async function scrapePokerStarsBlog(html: string, source: NewsSource): Promise<Article[]> {
-  const articles: Article[] = [];
-  const seen = new Set<string>();
-  const cardPattern = /<a\s+href=["'](\/poker\/learn\/news\/[^"'#?]+\/?)["'][^>]*>([\s\S]*?)<\/a>/gi;
-
-  for (const match of html.matchAll(cardPattern)) {
-    if (articles.length >= CONFIG.MAX_ARTICLES_PER_SOURCE) break;
-    const path = match[1] ?? '';
-    const card = match[2] ?? '';
-    const titleMatch = card.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-    const title = cleanText(titleMatch?.[1]);
-    if (!path || title.length < 15) continue;
-
-    const url = resolveUrl(path, source.baseUrl);
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-
-    const imageMatch = card.match(/<img[^>]+data-src=["']([^"']+)["']/i)
-      ?? card.match(/<img[^>]+src=["']([^"']+)["']/i);
-    const candidateImage = resolveUrl(imageMatch?.[1], source.baseUrl);
-    const image = candidateImage && !candidateImage.startsWith('data:')
-      ? candidateImage
-      : getContextualFallbackImage(title);
-    articles.push({ url, title, image, source });
-  }
-  return articles;
-}
-
 async function scrapeCardPlayer(html: string, source: NewsSource): Promise<Article[]> {
   const articles: Article[] = [];
   const seen = new Set<string>();
@@ -1185,9 +1147,6 @@ async function scrapeSource(source: NewsSource): Promise<Article[]> {
       case 'Poker.org':
         articles = await scrapePokerOrg(html, source);
         break;
-      case 'PokerStars Blog':
-        articles = await scrapePokerStarsBlog(html, source);
-        break;
       default:
         break;
     }
@@ -1340,12 +1299,18 @@ export async function mirrorArticleImage(article: Article): Promise<boolean> {
 /** The dispatcher allows this job 120 s and scraping takes about 11. */
 const BACKLOG_TURN_MS = 60_000;
 
+/** Open Claw drops this job at 120 seconds; leave room to answer. */
+const JOB_LIMIT_MS = 110_000;
+
 export async function newsScraper(c: Context) {
+  const startedAt = Date.now();
   const results: {
     sources: Record<string, SourceStats>;
     totalSaved: number;
     archived: number;
     pokerOrgHeal: { checked: number; healed: number };
+    recaps?: RecapRun;
+    storyCheck?: StoryCheck;
     imageBacklog?: { checked: number; left: number; errors: string[] };
     errors: string[];
   } = {
@@ -1418,6 +1383,19 @@ export async function newsScraper(c: Context) {
       }
     }
 
+    // Both run beside the housekeeping below. A failure is reported and costs no story.
+    const recaps = Date.now() - startedAt + RECAP_MAX_MS < JOB_LIMIT_MS
+      ? writeNewsRecaps().then((run) => { results.recaps = run; }).catch((error: unknown) => {
+        results.errors.push(`Recaps: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      : Promise.resolve();
+    const storyCheck = checkNewsStoriesAsReader().then(async (check) => {
+      results.storyCheck = check;
+      await reportStoryCheck(check);
+    }).catch((error: unknown) => {
+      results.errors.push(`Story check: ${error instanceof Error ? error.message : String(error)}`);
+    });
+
     results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
     // Stories are saved by now, so a failure here costs nothing but time.
@@ -1426,6 +1404,7 @@ export async function newsScraper(c: Context) {
       left: -1,
       errors: [error instanceof Error ? error.message : String(error)],
     }));
+    await Promise.all([recaps, storyCheck]);
 
     return c.json({
       success: true,
