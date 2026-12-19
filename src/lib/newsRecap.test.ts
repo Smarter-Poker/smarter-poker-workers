@@ -44,6 +44,7 @@ const GOOD = [
   'Cole had led when play began. He left with $84,000 as runner-up, beaten in the last pot when ace-jack could not catch tens. Priya Shah placed third, and the $61,250 she earned is her best live result to date.',
   'The tournament cleared its $500,000 guarantee comfortably. It is due back in the same room in March. For Ruiz the trophy almost never happened, since a flight delay left her registering just before entries shut on Friday, with the decision to travel in doubt until the end.',
 ].join('\n');
+const FINE = JSON.stringify({ unsupported: [] });
 const answer = (text: string) => JSON.stringify({ paragraphs: text.split('\n') });
 
 describe('what may be published as a recap', () => {
@@ -52,6 +53,9 @@ describe('what may be published as a recap', () => {
     ['a changed prize', GOOD.replace('$84,000', '$94,000'), /number not in source/],
     ['an invented count', GOOD.replace('a crucial early double', 'three crucial early doubles'), /number word/],
     ['an invented person', GOOD.replace('against Ben Cole', 'against Dana Cole'), /name not in source: Dana/],
+    ['money without its sign and commas', GOOD.replace('$84,000', '84000'), /as written: 84000/],
+    ['money written out', GOOD.replace('412 entries in Tampa', '412 dollars in Tampa'), /money written out/],
+    ['sentences without commas', GOOD.replace(/, /g, ' '), /missing commas/],
     ['an invented person opening a sentence', GOOD.replace('Cole had led', 'Dana Cole had led'), /name not in source: Dana/],
     ['copied sentences', GOOD.replace('It is due back in the same room in March.', 'The next edition will return to the same room in March.').replace('The tournament cleared', 'Organizers said the event beat its $500,000 guarantee by a wide margin. The tournament cleared'), /copied wording/],
     ['a quotation', `${GOOD} "It feels great," Ruiz said.`, /format/],
@@ -71,14 +75,14 @@ describe('writing recaps', () => {
   });
 
   it('saves a passing recap as the story body under our name', async () => {
-    state.answers = [answer(GOOD)];
+    state.answers = [answer(GOOD), FINE];
     expect(await writeNewsRecaps()).toMatchObject({ tried: 1, written: 1, skipped: [], errors: [] });
     expect(state.updates).toEqual([{ content: GOOD, author_name: 'Smarter.Poker', read_time: 1 }]);
   });
 
   it('gives the writer one more try, then leaves the story to the reader for good', async () => {
     const bad = answer(GOOD.replace('$84,000', '$94,000'));
-    state.answers = [bad, answer(GOOD)];
+    state.answers = [bad, answer(GOOD), FINE];
     expect((await writeNewsRecaps()).written).toBe(1);
     expect(state.prompts[1]).toContain('number not in source');
     state.updates = [];
@@ -87,6 +91,14 @@ describe('writing recaps', () => {
     expect(state.updates).toEqual([{ tags: ['news', RECAP_SKIPPED_TAG] }]);
     state.rows[0]!.tags = ['news', RECAP_SKIPPED_TAG];
     expect((await writeNewsRecaps()).tried).toBe(0);
+  });
+
+  it('publishes nothing the fact check rejects or cannot read', async () => {
+    const wrong = JSON.stringify({ unsupported: ['Shah finished second, not third'] });
+    state.answers = [answer(GOOD), wrong, answer(GOOD), 'not json'];
+    expect(await writeNewsRecaps()).toMatchObject({ written: 0 });
+    expect(state.prompts[2]).toContain('Shah finished second, not third');
+    expect(state.updates).toEqual([{ tags: ['news', RECAP_SKIPPED_TAG] }]);
   });
 
   it('respects a publisher that refuses, and retries a passing fault', async () => {
