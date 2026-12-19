@@ -116,9 +116,9 @@ describe('the news desk stays wired in', () => {
     expect(scraper).toContain('checkQuietSources()');
     expect(scraper).toContain('sendNewsAlerts()');
   });
-  it('watches every source it scrapes, except the retired one', () => {
+  it('watches every source it scrapes', () => {
     const names = [...scraper.slice(scraper.indexOf('const NEWS_SOURCES'), scraper.indexOf('KEYWORD_IMAGES')).matchAll(/name: '([^']+)'/g)].map((m) => m[1]);
-    expect(names.filter((n) => n !== 'PokerStars Blog').sort()).toEqual(Object.keys(QUIET_LIMIT_HOURS).sort());
+    expect(names.sort()).toEqual(Object.keys(QUIET_LIMIT_HOURS).sort());
   });
   it('never brings back a picture taken down on request', () => {
     const copy = 'https://k.supabase.co/storage/v1/object/public/images/news-mirror/pnimg.net/' + 'a'.repeat(32);
