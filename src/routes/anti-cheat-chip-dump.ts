@@ -206,11 +206,12 @@ export async function antiCheatChipDump(c: Context) {
   if (scanWindow.overridden && run.window_fully_covered !== true) {
     result.errors.push('detect_chip_dump_v2: the requested window is not fully covered by the rollup');
   }
-  result.pairs_scanned = Number(run.pairs_compared ?? run.pairs.length);
+  const pairs = Array.isArray(run.pairs) ? run.pairs : [];
+  result.pairs_scanned = Number(run.pairs_compared ?? pairs.length);
 
   // Evaluate each aggregated pair against thresholds and build candidate flag rows.
   const candidates: ChipDumpFlagCandidate[] = [];
-  for (const row of run.pairs) {
+  for (const row of pairs) {
     const giver = String(row.giver ?? '');
     const receiver = String(row.receiver ?? '');
     if (!giver || !receiver || giver === receiver) continue;
