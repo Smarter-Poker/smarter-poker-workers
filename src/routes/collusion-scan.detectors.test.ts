@@ -147,6 +147,37 @@ describe('scanSoftPlay', () => {
     expect(scanSoftPlay(hands as never)).toHaveLength(0);
   });
 
+  it('recognizes engine all_in (underscore) as postflop aggression, never a checkdown', () => {
+    // Flop check-check, turn check -> all_in shove -> call has 3 checks AND an all_in shove.
+    // Checking only 'all-in' (hyphen) misclassified every engine 'all_in' shove pot as a checkdown.
+    const hands = [
+      ...Array.from({ length: 40 }, () =>
+        hand({
+          players: [A, B],
+          winner: A,
+          postflop: [
+            { who: A, action: 'check' },
+            { who: B, action: 'check' },
+            { who: A, action: 'check' },
+            { who: B, action: 'all_in' },
+            { who: A, action: 'call' },
+          ],
+        }),
+      ),
+      ...Array.from({ length: 160 }, () =>
+        hand({
+          players: [C, D],
+          winner: C,
+          postflop: [
+            { who: C, action: 'bet' },
+            { who: D, action: 'call' },
+          ],
+        }),
+      ),
+    ];
+    expect(scanSoftPlay(hands as never)).toHaveLength(0);
+  });
+
   it('a passive room does not make everyone a suspect', () => {
     // EVERY pair checks down at the same rate. Nobody stands out from the
     // population, so nobody is flagged - the old raw-count bar flagged them all.

@@ -165,6 +165,18 @@ function actorOf(a: HandAction | undefined): string | undefined {
   return a?.userId ?? a?.user_id;
 }
 
+const POSTFLOP_AGGRESSION_VERBS = new Set(['bet', 'raise', 'all_in', 'all-in', 'allin']);
+
+/**
+ * Engine HandController writes `'all_in'` (underscore), never `'all-in'`.
+ * Recognizing both prevents an open-shove or turn/river shove after flop checks
+ * from being misclassified as a zero-aggression checkdown.
+ */
+function isPostflopAggression(action: string | undefined | null): boolean {
+  if (!action) return false;
+  return POSTFLOP_AGGRESSION_VERBS.has(action.toLowerCase());
+}
+
 interface HandRow {
   id: string;
   table_id: string | null;
@@ -369,9 +381,7 @@ function scanSoftPlay(hands: HandRow[]): Finding[] {
       );
       isCheckdown =
         postflopActions.filter((a) => a.action === 'check').length >= 3 &&
-        postflopActions.filter(
-          (a) => a.action === 'bet' || a.action === 'raise' || a.action === 'all-in',
-        ).length === 0;
+        postflopActions.filter((a) => isPostflopAggression(a.action)).length === 0;
     }
     if (!live || live.length < 2) continue;
 
@@ -893,9 +903,7 @@ export async function collusionScan(c: Context) {
               );
               const checkdown =
                 postflop.filter((a) => a.action === 'check').length >= 3 &&
-                postflop.filter(
-                  (a) => a.action === 'bet' || a.action === 'raise' || a.action === 'all-in',
-                ).length === 0;
+                postflop.filter((a) => isPostflopAggression(a.action)).length === 0;
 
               // The slim record the four detectors actually read. `actions`
               // is deliberately absent: nothing downstream touches it again,
