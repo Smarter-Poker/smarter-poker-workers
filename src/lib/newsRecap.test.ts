@@ -5,12 +5,14 @@ const state = vi.hoisted(() => ({
   updates: [] as Array<Record<string, unknown>>,
   answers: [] as string[],
   prompts: [] as string[],
+  efforts: [] as unknown[],
   status: 200,
   html: '',
 }));
 vi.mock('./grok.js', () => ({
   getOptionalGrokApiKey: () => 'k',
-  getGrokClient: () => ({ chat: { completions: { create: async (body: { messages: Array<{ content: string }> }) => {
+  getGrokClient: () => ({ chat: { completions: { create: async (body: { messages: Array<{ content: string }>; reasoning_effort?: string }) => {
+    state.efforts.push(body.reasoning_effort);
     state.prompts.push(body.messages[1]!.content);
     return { choices: [{ message: { content: state.answers.shift() ?? '{}' } }] };
   } } } }),
@@ -70,6 +72,7 @@ describe('writing recaps', () => {
     state.updates = [];
     state.answers = [];
     state.prompts = [];
+    state.efforts = [];
     state.status = 200;
     state.html = `<article>${SOURCE.split('\n').map((p) => `<p>${p}</p>`).join('')}</article>`;
   });
@@ -99,6 +102,19 @@ describe('writing recaps', () => {
     expect(await writeNewsRecaps()).toMatchObject({ written: 0 });
     expect(state.prompts[2]).toContain('Shah finished second, not third');
     expect(state.updates).toEqual([{ tags: ['news', RECAP_SKIPPED_TAG] }]);
+  });
+
+  it('writes nothing about accusations, courts or deaths', async () => {
+    state.rows[0]!.title = 'Player Accused Of Cheating At Harbor Classic';
+    expect((await writeNewsRecaps()).skipped[0]).toMatch(/needs a person/);
+    expect(state.prompts).toHaveLength(0);
+    expect(state.updates).toEqual([{ tags: ['news', RECAP_SKIPPED_TAG] }]);
+  });
+
+  it('never lets the model think past its time limit', async () => {
+    state.answers = [answer(GOOD), FINE];
+    await writeNewsRecaps();
+    expect(state.efforts).toEqual(['low', 'low']);
   });
 
   it('respects a publisher that refuses, and retries a passing fault', async () => {

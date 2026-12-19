@@ -16,7 +16,7 @@
 import { getGrokClient, getOptionalGrokApiKey } from './grok.js';
 import { getSupabase } from './supabase.js';
 import { guardedFetch } from './newsImageMirror.js';
-import { articleText, wordsOf } from './newsSummaries.js';
+import { articleText, needsAPerson, wordsOf } from './newsSummaries.js';
 
 export const RECAP_AUTHOR = 'Smarter.Poker';
 /** Marks a story whose recap was tried and refused, so it is never paid for twice. */
@@ -106,6 +106,8 @@ async function writeRecap(title: string, source: string, rejected: string | null
     response_format: { type: 'json_object' },
     max_tokens: 3_000,
     temperature: 0.4,
+    // Without this the model thinks for longer than MODEL_TIMEOUT_MS and the story is lost (2026-12-18).
+    reasoning_effort: 'low',
   }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
   let paragraphs: unknown;
   try {
@@ -140,6 +142,7 @@ async function unsupportedClaim(recap: string, source: string): Promise<string |
     response_format: { type: 'json_object' },
     max_tokens: 2_000,
     temperature: 0,
+    reasoning_effort: 'low',
   }, { timeout: MODEL_TIMEOUT_MS, maxRetries: 0 });
   try {
     const { unsupported } = JSON.parse(completion.choices[0]?.message?.content ?? '') as { unsupported?: unknown };
@@ -217,6 +220,9 @@ export async function writeNewsRecaps(now = Date.now()): Promise<RecapRun> {
       }
       const source = articleText(html).slice(0, MAX_SOURCE_CHARS);
       if (words(source).length < MIN_SOURCE_WORDS) return await skip('too little text');
+
+      // The same rule as summaries: nothing automatic about accusations, courts, illness or death.
+      if (needsAPerson(story.title, source)) return await skip('needs a person');
 
       let problem: string | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
