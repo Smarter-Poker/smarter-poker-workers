@@ -50,6 +50,7 @@ import { getSupabase } from '../lib/supabase.js';
 import {
   guardedFetch,
   isMirroredNewsImage,
+  isRemovedNewsImage,
   isOwnStorageUrl,
   isPublicHttpsUrl,
   mirrorNewsImage,
@@ -57,6 +58,7 @@ import {
   ownObjectExists,
   probeLink,
 } from '../lib/newsImageMirror.js';
+import { inPool } from '../lib/workPool.js';
 import { checkNewsPicturesAsReader, reportReaderCheck, type ReaderCheck } from '../lib/newsReaderCheck.js';
 import { articlePicture, getContextualFallbackImage, NEWS_POSTER_UUID, POKER_IMAGE_ROTATION } from './news-scraper.js';
 
@@ -68,7 +70,7 @@ const READER_CHECK_MS = 60_000;
 const CONCURRENCY = 4;
 const MAX_NEWS_ROWS = 300;
 const MAX_BACKLOG_ROWS = 1000;
-const BACKLOG_CONCURRENCY = 8;
+const BACKLOG_CONCURRENCY = 12;
 const MAX_VAULT_ROWS = 600;
 const MAX_MANIFEST_URLS = 200;
 
@@ -104,19 +106,6 @@ export async function probeImage(url: string | null | undefined): Promise<'image
   return 'image';
 }
 
-async function inBatches<T>(
-  items: T[],
-  deadline: number,
-  work: (item: T) => Promise<void>,
-  concurrency = CONCURRENCY,
-): Promise<boolean> {
-  for (let i = 0; i < items.length; i += concurrency) {
-    if (Date.now() > deadline) return true;
-    await Promise.all(items.slice(i, i + concurrency).map((item) => work(item).catch(() => undefined)));
-  }
-  return false;
-}
-
 interface NewsRow {
   id: string;
   title: string | null;
@@ -140,7 +129,7 @@ async function sweepNews(report: SweepReport, deadline: number): Promise<boolean
   }
   const rows = (data ?? []) as NewsRow[];
 
-  return inBatches(rows, deadline, async (row) => {
+  return inPool(rows, CONCURRENCY, deadline, async (row) => {
     report.news.checked += 1;
 
     if (row.source_url && (await probeLink(row.source_url)) === 'dead') {
@@ -176,6 +165,7 @@ async function copiedFromArticle(row: NewsRow): Promise<string | null> {
 
 /** Moves one story's picture onto our storage, or replaces it if it is broken. */
 async function repairNewsPicture(row: NewsRow, report: Pick<SweepReport, 'news' | 'errors'>): Promise<void> {
+  if (isRemovedNewsImage(row.image_url)) return;
   const supabase = getSupabase();
   const stock = Boolean(row.image_url && isStockPicture(row.image_url));
   let next: string | null = null;
@@ -237,10 +227,10 @@ async function sweepNewsBacklog(report: Pick<SweepReport, 'news' | 'errors'>, de
   }
   const rows = (data ?? []) as NewsRow[];
   const before = report.news.mirrored + report.news.placeholders;
-  const stopped = await inBatches(rows, deadline, async (row) => {
+  const stopped = await inPool(rows, BACKLOG_CONCURRENCY, deadline, async (row) => {
     report.news.backlogChecked += 1;
     await repairNewsPicture(row, report);
-  }, BACKLOG_CONCURRENCY);
+  });
   report.news.backlogLeft = Math.max(0, (count ?? rows.length) - (report.news.mirrored + report.news.placeholders - before));
   return stopped;
 }
@@ -311,7 +301,7 @@ async function sweepMagazine(report: SweepReport, deadline: number): Promise<boo
     return false;
   }
 
-  const stopped = await inBatches((vault ?? []) as VaultRow[], deadline, async (item) => {
+  const stopped = await inPool((vault ?? []) as VaultRow[], CONCURRENCY, deadline, async (item) => {
     report.magazine.vaultChecked += 1;
     if (isOwnStorageUrl(item.vaulted_image_url) && !(await ownObjectExists(item.vaulted_image_url!))) {
       const { error } = await supabase
@@ -341,7 +331,7 @@ async function sweepMagazine(report: SweepReport, deadline: number): Promise<boo
   collectOwnUrls(published.manifest_json, urls);
   if (published.cover_image_url && isOwnStorageUrl(published.cover_image_url)) urls.add(published.cover_image_url);
   const broken = new Set<string>();
-  const stoppedManifest = await inBatches([...urls].slice(0, MAX_MANIFEST_URLS), deadline, async (url) => {
+  const stoppedManifest = await inPool([...urls].slice(0, MAX_MANIFEST_URLS), CONCURRENCY, deadline, async (url) => {
     report.magazine.manifestImagesChecked += 1;
     if (!(await ownObjectExists(url))) broken.add(url);
   });

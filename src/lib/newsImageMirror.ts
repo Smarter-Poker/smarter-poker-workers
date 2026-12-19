@@ -131,6 +131,11 @@ export function isMirroredNewsImage(url: string | null | undefined): boolean {
     && url.includes(`/storage/v1/object/public/${NEWS_MIRROR_BUCKET}/${NEWS_MIRROR_PREFIX}/`);
 }
 
+/** True for a picture taken down on request. Such a story is never repaired: its article still offers the original. */
+export function isRemovedNewsImage(url: string | null | undefined): boolean {
+  return isMirroredNewsImage(url) && /[?&]removed=1\b/.test(url!);
+}
+
 /** True when the URL is any object on our own Supabase storage. */
 export function isOwnStorageUrl(url: string | null | undefined): boolean {
   return typeof url === 'string' && /^https:\/\/[a-z0-9]+\.supabase\.co\/storage\/v1\/object\/public\//i.test(url);
@@ -179,9 +184,13 @@ export async function mirrorNewsImage(
   const { error } = await bucket.upload(path, bytes, {
     contentType: kind.contentType,
     cacheControl: '31536000',
-    upsert: true,
+    // Never replace what is already there. A picture taken down on request has
+    // our own artwork at its path (World Hub: /api/news/remove-picture), and
+    // the check above can miss it when storage answers slowly.
+    upsert: false,
   });
   if (error) {
+    if (/already exists|duplicate/i.test(error.message)) return publicUrl;
     console.warn(`[news-image-mirror] upload failed: ${error.message}`);
     return null;
   }

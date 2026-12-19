@@ -279,7 +279,7 @@ describe('every saved picture is our own copy', () => {
     expect(body).toMatch(/if \(!image && item\.link\) \{\s*const articleHtml = await fetchArticlePage\(item\.link\);/);
     expect(body.indexOf('fetchArticlePage(item.link)')).toBeLessThan(body.indexOf('extractCardPlayerImage(item.link)'));
     // The older pictures get a turn on every run, after the stories are saved.
-    expect(src).toMatch(/archiveOldArticles\(\);[\s\S]{0,200}await copyNewsBacklog\(BACKLOG_TURN_MS\)\.catch/);
+    expect(src).toMatch(/archiveOldArticles\(\);[\s\S]{0,700}copyNewsBacklog\(BACKLOG_TURN_MS\)/);
     // No source list: every story, video stories included, is copied before it is saved.
     expect(src).not.toMatch(/MIRROR_IMAGE_SOURCES/);
     expect(src).toMatch(/for \(const article of articles\) \{\s*const mirrored = await mirrorArticleImage\(article\);[\s\S]{0,300}await saveArticle\(article/);

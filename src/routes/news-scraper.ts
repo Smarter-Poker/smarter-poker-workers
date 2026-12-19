@@ -45,6 +45,9 @@ import type { Context } from 'hono';
 import RssParser from 'rss-parser';
 import { getSupabase } from '../lib/supabase.js';
 import { isMirroredNewsImage, mirrorNewsImage } from '../lib/newsImageMirror.js';
+import { checkQuietSources, type QuietSource } from '../lib/newsQuietSources.js';
+import { summariseRecentStories, type SummaryReport } from '../lib/newsSummaries.js';
+import { topicFromHeadline } from '../lib/newsTopics.js';
 import { copyNewsBacklog } from './image-health-sweep.js';
 import { publicFetch } from '../lib/publicUrl.js';
 
@@ -1261,7 +1264,9 @@ async function saveArticle(article: Article, newsPosterId: string | null): Promi
         content: '',
         excerpt: article.title.slice(0, 150),
         image_url: article.image,
-        category: article.source.category,
+        category: topicFromHeadline(article.title, article.source.category),
+        // Null until it is measured. The column's own default is an invented 3.
+        read_time: null,
         source_url: article.url,
         source_name: article.source.name,
         source_box: article.source.box,
@@ -1339,6 +1344,25 @@ export async function mirrorArticleImage(article: Article): Promise<boolean> {
 
 /** The dispatcher allows this job 120 s and scraping takes about 11. */
 const BACKLOG_TURN_MS = 60_000;
+/** A summary already being written when this ends may take 25 s more. */
+const SUMMARY_TURN_MS = 45_000;
+
+/**
+ * Tells the site that new stories are in. It owns who asked for alerts, and
+ * claims each story once, so a repeated call cannot notify anyone twice.
+ */
+export async function sendNewsAlerts(): Promise<string> {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) throw new Error('CRON_SECRET is not set');
+  const response = await fetch('https://smarter.poker/api/news/notify-new?hours=6&limit=10', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${secret}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = (await response.json().catch(() => ({}))) as { pushed?: number; recipients?: number; error?: string };
+  if (!response.ok) throw new Error(`HTTP ${response.status} ${body.error ?? ''}`.trim());
+  return `${body.pushed ?? 0} sent to ${body.recipients ?? 0}`;
+}
 
 export async function newsScraper(c: Context) {
   const results: {
@@ -1347,6 +1371,9 @@ export async function newsScraper(c: Context) {
     archived: number;
     pokerOrgHeal: { checked: number; healed: number };
     imageBacklog?: { checked: number; left: number; errors: string[] };
+    summaries?: SummaryReport;
+    quietSources?: QuietSource[];
+    alerts?: string;
     errors: string[];
   } = {
     sources: {},
@@ -1420,12 +1447,21 @@ export async function newsScraper(c: Context) {
 
     results.pokerOrgHeal = await pokerOrgHeal;
     results.archived = await archiveOldArticles();
-    // Stories are saved by now, so a failure here costs nothing but time.
-    results.imageBacklog = await copyNewsBacklog(BACKLOG_TURN_MS).catch((error: unknown) => ({
-      checked: 0,
-      left: -1,
-      errors: [error instanceof Error ? error.message : String(error)],
-    }));
+    // Stories are saved by now, so a failure in any of these costs nothing but
+    // time. They share one turn, so the run takes no longer than it did.
+    const failed = (what: string) => (error: unknown) => {
+      results.errors.push(`${what}: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    };
+    const [backlog, summaries, quiet] = await Promise.all([
+      copyNewsBacklog(BACKLOG_TURN_MS).catch(failed('image backlog')),
+      summariseRecentStories(Date.now() + SUMMARY_TURN_MS).catch(failed('summaries')),
+      checkQuietSources().catch(failed('quiet sources')),
+    ]);
+    results.imageBacklog = backlog;
+    results.summaries = summaries;
+    results.quietSources = quiet;
+    if (results.totalSaved > 0) results.alerts = await sendNewsAlerts().catch(failed('news alerts'));
 
     return c.json({
       success: true,
