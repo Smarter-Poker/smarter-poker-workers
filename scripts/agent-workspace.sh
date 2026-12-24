@@ -38,35 +38,23 @@ fi
 
 # Resolve the main clone regardless of which worktree we were invoked from.
 ROOT=$(git rev-parse --path-format=absolute --git-common-dir)
+# A CLONE THAT SAYS IT IS BARE (2026-11-07). A git child that inherited a
+# hook's GIT_DIR ran `git init` and wrote core.bare=true into this clone's
+# shared config; every worktree, including the one this would make, then fails
+# with "must be run in a work tree". Refuse with the repair, never paper over
+# it (scripts/guard-bare-flip.sh holds the cause and the same check).
+case "$ROOT" in
+  */.git)
+    if [ "$(git config --file "$ROOT/config" --get core.bare 2>/dev/null)" = true ]; then
+      echo "REFUSED: ${ROOT%/.git} has a working tree but its config says core.bare=true, which breaks every worktree." >&2
+      echo "  Restore it, then run this again:  git config --file \"$ROOT/config\" core.bare false" >&2
+      echo "  Cause and history: scripts/guard-bare-flip.sh" >&2
+      exit 1
+    fi
+    ;;
+esac
 ROOT=${ROOT%/.git}
 REPO=$(basename "$ROOT")
-# ── WORKTREES LIVE ON THE EXTERNAL SSD (2026-09-29) ────────────────────────
-#
-# AGENTS.md has said for weeks that agent worktrees belong on
-# /Volumes/SmarterWork/agent-work. This script said otherwise, and this script
-# is what agents actually run: its default put every tree it made under
-# $HOME/Documents/.agent-trees. On 2026-09-29 the Mac carried 659 registered
-# worktrees, 490 of them on the boot disk, which reached 100% of its container
-# with 116 MiB left. Nothing announced itself as "disk full": npm ci died with
-# ENOSPC inside a pre-push gate, vitest failed on temp files, and a merge
-# resolved into a tree that could not be written. Agents spent hours on it.
-#
-# So the default follows the law: the SSD when it is mounted and writable, the
-# old path only as a fallback for a machine that has no SSD attached, and
-# AGENT_WORKTREE_ROOT still overrides both.
-SSD_TREES="/Volumes/SmarterWork/agent-work"
-if [ -n "${AGENT_WORKTREE_ROOT:-}" ]; then
-  TREES="$AGENT_WORKTREE_ROOT"
-elif [ -d "$SSD_TREES" ] && [ -w "$SSD_TREES" ]; then
-  TREES="$SSD_TREES/$REPO"
-else
-  echo "note: $SSD_TREES is not mounted or not writable; falling back to the boot disk." >&2
-  TREES="$HOME/Documents/.agent-trees/$REPO"
-fi
-
-SAFE_AGENT=$(printf '%s' "$AGENT" | tr -c 'A-Za-z0-9._-' '-')
-BRANCH="agent/${SAFE_AGENT}/$(printf '%s' "$SLUG" | sed 's#^agent/[^/]*/##')"
-DIR="$TREES/$SAFE_AGENT"
 
 # ── THE COPY ON DISK IS NOT NECESSARILY THE ESTATE'S (2026-09-11) ───────────
 #
@@ -110,6 +98,152 @@ if [ -z "${AGENT_WORKSPACE_REEXEC:-}" ] && [ -r "$0" ]; then
     AGENT_WORKSPACE_REEXEC=1 exec bash "$_MAIN_SCRIPT" "$@"
   fi
 fi
+
+# ── WORKTREES LIVE ON THE EXTERNAL SSD (2026-09-29) ────────────────────────
+#
+# AGENTS.md has said for weeks that agent worktrees belong on
+# /Volumes/SmarterWork/agent-work. This script said otherwise, and this script
+# is what agents actually run: its default put every tree it made under
+# $HOME/Documents/.agent-trees. On 2026-09-29 the Mac carried 659 registered
+# worktrees, 490 of them on the boot disk, which reached 100% of its container
+# with 116 MiB left. Nothing announced itself as "disk full": npm ci died with
+# ENOSPC inside a pre-push gate, vitest failed on temp files, and a merge
+# resolved into a tree that could not be written. Agents spent hours on it.
+#
+# So the default follows the law: the SSD when it is mounted and writable, the
+# old path only as a fallback for a machine that has no SSD attached, and
+# AGENT_WORKTREE_ROOT still overrides both.
+#
+# A ROOT IS WRITABLE WHEN A FILE CAN BE MADE IN IT, NOT WHEN `-w` SAYS SO
+# (2026-11-21). /Volumes/SmarterWork/agent-work became root-owned and
+# read-only; SSD2 (extreme-capacity) is the preferred external work volume
+# under the November 9, 2026 owner storage direction, ahead of the SSD root and
+# shared-capacity. The old selection fell through to the boot disk (forbidden
+# while the SSD is mounted) and died later with a bare "Permission denied", so
+# every agent had to discover AGENT_WORKTREE_ROOT by hand. Now each candidate
+# is proved by creating and removing a probe file (requiring its parent volume
+# directory to exist so an unmounted subdir is never fabricated), the order is
+# extreme-capacity -> SSD root -> shared-capacity, the boot disk is used only
+# when no SSD is attached, and when no candidate can be written the script
+# refuses here, once, naming the variable.
+# The function is inline (not sourced) because the handover above runs
+# origin/main's copy of this file from a temporary path.
+# >>> choose_agent_worktree_root
+agent_root_writable() {
+  local d="$1" probe
+  mkdir -p "$d" 2>/dev/null || return 1
+  probe=$(mktemp "$d/.agent-workspace-probe.XXXXXX" 2>/dev/null) || return 1
+  rm -f "$probe"
+}
+
+# usage: choose_agent_worktree_root <repo> <ssd agent-work dir> <boot-disk fallback>
+# Prints the chosen root on stdout; refuses (exit status 1) with one message.
+choose_agent_worktree_root() {
+  local repo="$1" ssd="$2" boot="$3" cand
+  if [ -n "${AGENT_WORKTREE_ROOT:-}" ]; then
+    if agent_root_writable "$AGENT_WORKTREE_ROOT"; then
+      printf '%s\n' "$AGENT_WORKTREE_ROOT"
+      return 0
+    fi
+    echo "REFUSED: AGENT_WORKTREE_ROOT=$AGENT_WORKTREE_ROOT is not writable. Set AGENT_WORKTREE_ROOT to a writable directory, for example $ssd/extreme-capacity/$repo." >&2
+    return 1
+  fi
+  if [ -d "$ssd" ]; then
+    for cand in "$ssd/extreme-capacity/$repo" "$ssd/$repo" "$ssd/shared-capacity/$repo"; do
+      if [ -d "${cand%/*}" ] && agent_root_writable "$cand"; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done
+    echo "REFUSED: no writable worktree root on the SSD ($ssd/extreme-capacity/$repo, $ssd/$repo and $ssd/shared-capacity/$repo all refused a write), and the boot disk is not used while the SSD is attached. Set AGENT_WORKTREE_ROOT to a writable directory on the SSD." >&2
+    return 1
+  fi
+  if agent_root_writable "$boot"; then
+    echo "note: $ssd is not mounted; falling back to the boot disk." >&2
+    printf '%s\n' "$boot"
+    return 0
+  fi
+  echo "REFUSED: $ssd is not mounted and $boot is not writable. Set AGENT_WORKTREE_ROOT to a writable directory." >&2
+  return 1
+}
+# <<< choose_agent_worktree_root
+SSD_TREES="/Volumes/SmarterWork/agent-work"
+TREES=$(choose_agent_worktree_root "$REPO" "$SSD_TREES" "$HOME/Documents/.agent-trees/$REPO") || exit 1
+
+SAFE_AGENT=$(printf '%s' "$AGENT" | tr -c 'A-Za-z0-9._-' '-')
+BRANCH="agent/${SAFE_AGENT}/$(printf '%s' "$SLUG" | sed 's#^agent/[^/]*/##')"
+DIR="$TREES/$SAFE_AGENT"
+
+# ── ONE CHECKOUT AT A TIME, AND ONLY WHAT THE LANE NEEDS (2026-11-18) ──────
+#
+# Measured on 2026-11-18 about 13:00 Chicago: six or more agents were running
+# full `git worktree add` / `git reset --hard` checkouts of this 40,000-plus
+# file tree at the same moment, the Mac's load average sat at 41, and a
+# checkout that finishes in about 40 seconds on its own hung for over ten
+# minutes. Two were cut off half way (index staged as all-deleted, files
+# untracked), and one of those half-made trees belonged to a second lane
+# working the same incident as the first.
+#
+# So the checkout itself is serialized machine-wide: a mkdir lock in the
+# shared git directory, held only for the `worktree add`. A lock whose holder
+# process has exited (or that never got a holder written within a minute) is
+# taken over, so a killed agent never wedges the next one. The wait is bounded
+# by AGENT_CHECKOUT_WAIT_SECONDS (default 900) and then refuses loudly rather
+# than adding one more full checkout to the pile.
+#
+# AGENT_SPARSE_PATHS="dir1 dir2" opts a lane into a cone sparse checkout of
+# those directories plus .husky, scripts and docs/agent-policy (root files
+# always come along). Use it only for a lane whose push does not need the
+# whole tree; the default stays a full checkout.
+# The lock lives in the shared git directory, resolved only when a tree is
+# actually being created (agent-checkout.lock).
+CHECKOUT_LOCK="${CHECKOUT_LOCK:-}"
+
+acquire_checkout_lock() {
+  local waited=0 holder limit="${AGENT_CHECKOUT_WAIT_SECONDS:-900}"
+  [ -n "$CHECKOUT_LOCK" ] || CHECKOUT_LOCK="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/agent-checkout.lock"
+  while ! mkdir "$CHECKOUT_LOCK" 2>/dev/null; do
+    holder="$(cat "$CHECKOUT_LOCK/pid" 2>/dev/null || true)"
+    if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } \
+       || { [ -z "$holder" ] && [ -n "$(find "$CHECKOUT_LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
+      echo "# checkout lock left by ${holder:-a process that never registered}; taking it over" >&2
+      mv "$CHECKOUT_LOCK" "${CHECKOUT_LOCK}.stale.$$" 2>/dev/null && rm -rf "${CHECKOUT_LOCK}.stale.$$" || true
+      continue
+    fi
+    if [ "$waited" -ge "$limit" ]; then
+      echo "another agent's checkout (pid ${holder:-unknown}) has held $CHECKOUT_LOCK for ${limit}s;" >&2
+      echo "refusing rather than adding a second full checkout. Raise AGENT_CHECKOUT_WAIT_SECONDS to wait longer." >&2
+      return 1
+    fi
+    [ "$waited" -eq 0 ] && echo "# waiting for another agent's checkout to finish (pid ${holder:-starting})..." >&2
+    sleep 2
+    waited=$((waited + 2))
+  done
+  echo $$ > "$CHECKOUT_LOCK/pid"
+  trap 'rm -rf "$CHECKOUT_LOCK"' EXIT INT TERM
+}
+
+release_checkout_lock() {
+  rm -rf "$CHECKOUT_LOCK"
+  trap - EXIT INT TERM
+}
+
+create_worktree() {
+  local rc=0
+  acquire_checkout_lock || return 1
+  if [ -n "${AGENT_SPARSE_PATHS:-}" ]; then
+    git -C "$ROOT" worktree add --no-checkout -b "$BRANCH" "$DIR" origin/main >/dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      # shellcheck disable=SC2086 # the paths are a word list by design
+      git -C "$DIR" sparse-checkout set --cone .husky scripts docs/agent-policy $AGENT_SPARSE_PATHS \
+        && git -C "$DIR" read-tree -mu HEAD || rc=$?
+    fi
+  else
+    git -C "$ROOT" worktree add -b "$BRANCH" "$DIR" origin/main >/dev/null || rc=$?
+  fi
+  release_checkout_lock
+  return "$rc"
+}
 
 # MAC_DEPENDENCIES_CI_ONLY_V1
 # User policy, 2026-09-11: Mac worktrees receive no dependency copies or installs.
@@ -156,23 +290,83 @@ fi
 # what is missing rather than assuming creation succeeded. Cloning is a no-op
 # when the directory is already there, so the steady-state cost is one `[ -e ]`
 # per package root.
-provision_node_modules() {
-  if [ "$(uname -s)" = Darwin ]; then
-    echo "# ${1:-.}/node_modules: automatic Mac provisioning disabled; prepare owned SSD dependencies for required local prechecks" >&2
+# THE INSTALL THAT RUNS IN THE TREE (2026-11-07). `--ignore-scripts` because the
+# root's `prepare` only re-points core.hooksPath, which ensure-hooks.sh already
+# did, and no install here may run a lifecycle script in an unreviewed tree.
+# Every path that ends in "run npm ci yourself" prints THIS command verbatim,
+# because twice today a fresh worktree reached `.husky/pre-push` with no
+# server/node_modules and was BLOCKED with "required local server dependencies
+# are incomplete" and no command to type.
+TREE_NPM_CI="npm ci --ignore-scripts --no-audit --no-fund"
+
+# NEVER ALLOW A WORKTREE node_modules SYMLINK TO SURVIVE OR BE INSTALLED THROUGH (2026-11-28).
+# `npm ci` / `npm install` deletes and rewrites through a symlinked node_modules,
+# gutting the shared clone's install for every worktree on the machine at once.
+# Refuse read-only (without mutating the link or its target) and name the exact
+# safe unlink + isolated install command.
+refuse_symlinked_node_modules() {
+  local dst="$1" label="$2" target
+  if [ -L "$dst/node_modules" ]; then
+    target="$(readlink "$dst/node_modules" 2>/dev/null || echo 'unknown')"
+    echo "REFUSED: $label ($dst/node_modules) is a symlink (-> $target)." >&2
+    echo "  Running npm ci or npm install inside this worktree would write through the symlink and gut the shared node_modules." >&2
+    echo "  Remove ONLY the worktree symlink (never the target), then install isolated dependencies:" >&2
+    echo "    rm \"$dst/node_modules\" && (cd \"$dst\" && $TREE_NPM_CI)" >&2
+    return 1
+  fi
+  return 0
+}
+
+install_in_tree() {
+  # $1 = absolute package dir, $2 = label
+  refuse_symlinked_node_modules "$1" "$2" || return 1
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "# $2: npm is not on PATH - run: (cd \"$1\" && $TREE_NPM_CI)" >&2
     return 0
   fi
+  echo "# $2: installing this tree's lockfile exactly ($TREE_NPM_CI, about a minute)..." >&2
+  (cd "$1" && $TREE_NPM_CI 2>&1 | tail -3 | sed "s/^/#   /" >&2) || true
+  if node_modules_matches_lockfile "$1/node_modules" "$1/package-lock.json"; then
+    echo "# $2: now matches this tree's lockfile" >&2
+  else
+    echo "# $2: STILL does not match this tree's lockfile - run: (cd \"$1\" && $TREE_NPM_CI) and read its output" >&2
+  fi
+}
+
+provision_node_modules() {
   # $1 = package dir relative to the repo root ("" for the root itself)
   local rel="$1"
   local src="$ROOT${rel:+/$rel}"
   local dst="$DIR${rel:+/$rel}"
   local label="${rel:-.}/node_modules"
 
+  refuse_symlinked_node_modules "$dst" "$label" || return 1
+
+  if [ "$(uname -s)" = Darwin ]; then
+    echo "# $label: automatic Mac provisioning disabled; prepare owned SSD dependencies for required local prechecks" >&2
+    if [ -f "$dst/package.json" ] && [ -f "$dst/package-lock.json" ] \
+       && ! node_modules_matches_lockfile "$dst/node_modules" "$dst/package-lock.json"; then
+      echo "#   the pre-push hook will BLOCK without it; run: (cd \"$dst\" && $TREE_NPM_CI)" >&2
+    fi
+    return 0
+  fi
+
   [ -d "$dst" ] || return 0
   # A directory is not a package. Without this, a branch where server/ exists
   # but carries no manifest still gets ~700 packages dropped into it.
   [ -f "$dst/package.json" ] || return 0
 
-  [ -e "$dst/node_modules" ] && return 0
+  if [ -e "$dst/node_modules" ]; then
+    # Reused worktree lockfile parity (2026-12-02): a pre-existing server/node_modules
+    # or root node_modules whose lockfile moved would otherwise slip past presence checks
+    # and fail pre-push later. Repair only in-tree when non-Mac lockfile drifts.
+    if [ -f "$dst/package-lock.json" ] \
+       && ! node_modules_matches_lockfile "$dst/node_modules" "$dst/package-lock.json"; then
+      echo "# $label: existing install does not satisfy this tree's lockfile; syncing in-tree" >&2
+      install_in_tree "$dst" "$label"
+    fi
+    return 0
+  fi
 
   # PRESENT IS NOT USABLE, at the source either (2026-09-08). The World Hub's
   # main clone held ONE package (typescript) after an interrupted install and a
@@ -197,8 +391,12 @@ provision_node_modules() {
 
   if [ ! -d "$src/node_modules" ]; then
     # Silence here is how the server/ hole survived: nothing was provisioned
-    # and nothing said so.
-    echo "# $label: the main clone has none either - run 'npm ci' in ${rel:-the clone root}" >&2
+    # and nothing said so. And a MESSAGE is how it survived a second time
+    # (2026-11-07): the clone had nothing to donate, this line told the agent
+    # to run npm ci, and the agent met the pre-push BLOCK instead. The tree
+    # owns its node_modules, so install it here, root and server/ alike.
+    echo "# $label: the main clone has none either - installing in the tree" >&2
+    [ -f "$dst/package-lock.json" ] && install_in_tree "$dst" "$label"
     return 0
   fi
 
@@ -221,7 +419,7 @@ provision_node_modules() {
       src="${fresh%/node_modules}"
       src="${src%${rel:+/$rel}}"
     else
-      echo "# $label: no install on this machine matches this tree's lockfile; npm ci runs here after the clone" >&2
+      echo "# $label: no install on this machine matches this tree's lockfile; $TREE_NPM_CI runs here after the clone" >&2
     fi
   fi
 
@@ -245,7 +443,8 @@ provision_node_modules() {
     mv "$tmp" "$dst/node_modules" && echo "# $label: copied from $src (no copy-on-write here)" >&2
   else
     rm -rf "$tmp" 2>/dev/null || true
-    echo "# $label: could not be provisioned - run 'npm ci' in ${rel:-the tree root}" >&2
+    echo "# $label: could not be cloned - installing in the tree instead" >&2
+    [ -f "$dst/package-lock.json" ] && install_in_tree "$dst" "$label"
     return 0
   fi
 
@@ -255,17 +454,7 @@ provision_node_modules() {
   # agent was already spending by hand, after a failed hook, without knowing why.
   if [ -f "$dst/package-lock.json" ] \
      && ! node_modules_matches_lockfile "$dst/node_modules" "$dst/package-lock.json"; then
-    if command -v npm >/dev/null 2>&1; then
-      echo "# $label: installing this tree's lockfile exactly (npm ci, about a minute)..." >&2
-      (cd "$dst" && npm ci --no-audit --no-fund 2>&1 | tail -3 | sed "s/^/#   /" >&2) || true
-      if node_modules_matches_lockfile "$dst/node_modules" "$dst/package-lock.json"; then
-        echo "# $label: now matches this tree's lockfile" >&2
-      else
-        echo "# $label: STILL does not match this tree's lockfile - run 'npm ci' in ${rel:-the tree root} and read its output" >&2
-      fi
-    else
-      echo "# $label: does not match this tree's lockfile and npm is not on PATH - run 'npm ci' in ${rel:-the tree root}" >&2
-    fi
+    install_in_tree "$dst" "$label"
   fi
 }
 
@@ -339,17 +528,29 @@ find_node_modules_donor() {
 # carries its own manifest" - so the next package added would have been silently
 # unprovisioned, which is the same failure one package later.
 provision_all_package_roots() {
-  provision_node_modules ""
-  while IFS= read -r _manifest; do
-  [ -n "$_manifest" ] || continue
-  provision_node_modules "${_manifest%/package.json}"
-  done <<EOF_PKGS
-$(cd "$ROOT" 2>/dev/null && find . -name package.json \
+  local _nested _manifest
+  _nested="$(cd "$ROOT" 2>/dev/null && find . -name package.json \
     -not -path '*/node_modules/*' -not -path './.git/*' \
     -not -path './.cowork-trees/*' -not -path './.agent-trees/*' \
-    -mindepth 2 -maxdepth 3 2>/dev/null | sed 's|^\./||')
+    -mindepth 2 -maxdepth 3 2>/dev/null | sed 's|^\./||')"
+  # Preflight EVERY package root before any clone/install runs so a symlinked
+  # nested package (e.g. server/node_modules) aborts cleanly without side effects.
+  refuse_symlinked_node_modules "$DIR" "./node_modules" || return 1
+  while IFS= read -r _manifest; do
+    [ -n "$_manifest" ] || continue
+    local _rel="${_manifest%/package.json}"
+    refuse_symlinked_node_modules "$DIR/$_rel" "$_rel/node_modules" || return 1
+  done <<EOF_SYMLINK_PREFLIGHT
+$_nested
+EOF_SYMLINK_PREFLIGHT
+
+  provision_node_modules ""
+  while IFS= read -r _manifest; do
+    [ -n "$_manifest" ] || continue
+    provision_node_modules "${_manifest%/package.json}"
+  done <<EOF_PKGS
+$_nested
 EOF_PKGS
-  unset _manifest
 }
 
 # ── PRESENT IS NOT THE SAME AS USABLE (2026-08-25) ──
@@ -373,6 +574,7 @@ verify_native_deps() {
   # this path must neither copy native packages nor remove incomplete ones.
   [ "$(uname -s)" = Darwin ] && return 0
   local dst="$1"
+  refuse_symlinked_node_modules "$dst" "$dst/node_modules" || return 1
   [ -d "$dst/node_modules" ] || return 0
 
   # ONLY THIS PLATFORM'S PACKAGE. npm creates a directory for every platform in
@@ -408,7 +610,7 @@ verify_native_deps() {
       cp -Rc "$donor" "$pkg" 2>/dev/null || cp -R "$donor" "$pkg" 2>/dev/null
       echo "# native dep repaired: $name (it was installed empty)" >&2
     else
-      echo "# native dep $name is empty and no good copy exists in this repo - run 'npm ci'" >&2
+      echo "# native dep $name is empty and no good copy exists in this repo - run: (cd \"$dst\" && $TREE_NPM_CI)" >&2
     fi
   done
   return 0
@@ -476,8 +678,12 @@ if [ -d "$DIR" ] && git -C "$DIR" rev-parse --git-dir >/dev/null 2>&1; then
     # startup, and a workspace script that said "leaving it as it is" and did.
     provision_all_package_roots
     verify_all_native_deps
-    node "$DIR/docs/agent-policy/agent-policy.mjs" check >&2
-    echo "# Read current policy: node '$DIR/docs/agent-policy/agent-policy.mjs' read" >&2
+    # smarter-poker-workers carries no policy bundle; its tree was made and then
+    # this script exited 1 (2026-12-24). A bundle that is there must still pass.
+    if [ -f "$DIR/docs/agent-policy/agent-policy.mjs" ]; then
+      node "$DIR/docs/agent-policy/agent-policy.mjs" check >&2
+      echo "# Read current policy: node '$DIR/docs/agent-policy/agent-policy.mjs' read" >&2
+    fi
     [ "$MODE" = "--print-path" ] && echo "$DIR" || echo "cd '$DIR'"
     exit 0
   fi
@@ -492,7 +698,7 @@ else
     echo "branch '$BRANCH' already exists without its expected worktree; choose a new slug" >&2
     exit 1
   fi
-  git -C "$ROOT" worktree add -b "$BRANCH" "$DIR" origin/main >/dev/null
+  create_worktree || exit 1
 fi
 
 # The one identity this estate can deploy under. Vercel refuses to build a
@@ -546,8 +752,12 @@ bash "$ROOT/scripts/check-checkout-freshness.sh" --quiet 2>&1 | sed "s/^/# /" >&
 provision_all_package_roots
 verify_all_native_deps
 
-node "$DIR/docs/agent-policy/agent-policy.mjs" check >&2
-echo "# Read current policy: node '$DIR/docs/agent-policy/agent-policy.mjs' read" >&2
+# smarter-poker-workers carries no policy bundle; its tree was made and then
+# this script exited 1 (2026-12-24). A bundle that is there must still pass.
+if [ -f "$DIR/docs/agent-policy/agent-policy.mjs" ]; then
+  node "$DIR/docs/agent-policy/agent-policy.mjs" check >&2
+  echo "# Read current policy: node '$DIR/docs/agent-policy/agent-policy.mjs' read" >&2
+fi
 echo "# worktree: $DIR" >&2
 echo "# branch:   $BRANCH  (from origin/main)" >&2
 if [ "$MODE" = "--print-path" ]; then
