@@ -833,14 +833,16 @@ export async function commentOnPosts(
 
         if (!error && taggedFriend) {
             console.debug(`   ${horse.name} tagged @${taggedFriend.username}`);
-            await getSupabase().from('notifications').insert({
+            const { error: mentionError } = await getSupabase().from('notifications').insert({
                 user_id: taggedFriend.profile_id,
                 actor_id: horse.profile_id,
                 type: 'mention',
                 title: horse.name,
-                reference_id: post.id,
-                message: `mentioned you in a comment`
+                message: `mentioned you in a comment`,
+                link: `/hub/social-media?post_id=${post.id}`,
+                data: { post_id: post.id }
             });
+            if (mentionError) bump(skips, 'mention_notice_failed');
             await sendSocialPush(taggedFriend.profile_id, horseIds, 'New Mention', `${horse.name} mentioned you in a comment.`, `/hub/social-media?post_id=${post.id}`);
         }
 
