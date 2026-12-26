@@ -560,13 +560,13 @@ export async function scrapeCharitySchedules(c: Context) {
 
     if (!isDryRun) {
       try {
-        await supabase.from('data_audit_log').insert({
+        const { error: auditError } = await supabase.from('data_audit_log').insert({
+          record_id: batchId,
           table_name: 'venue_daily_tournaments',
           action: 'charity_schedule_cron',
-          records_affected: stats.inserted,
           batch_id: batchId,
           agent_id: 'scrape-charity-schedules-cron',
-          details: JSON.stringify({
+          scrape_proof: JSON.stringify({
             started_at: startedAt,
             completed_at: new Date().toISOString(),
             total_venues: stats.total,
@@ -581,6 +581,7 @@ export async function scrapeCharitySchedules(c: Context) {
             script: '/cron/scrape-charity-schedules',
           }),
         });
+        if (auditError) throw new Error(auditError.message);
       } catch (auditErr) {
         console.warn(
           '[scrape-charity-schedules] audit log non-fatal:',
