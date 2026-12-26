@@ -202,7 +202,9 @@ CHECKOUT_LOCK="${CHECKOUT_LOCK:-}"
 acquire_checkout_lock() {
   local waited=0 holder limit="${AGENT_CHECKOUT_WAIT_SECONDS:-900}"
   [ -n "$CHECKOUT_LOCK" ] || CHECKOUT_LOCK="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/agent-checkout.lock"
-  while ! mkdir "$CHECKOUT_LOCK" 2>/dev/null; do
+  # mkdir alone does not name the winner on Ubuntu 26.04 (Rust coreutils answers
+  # 0 to several racing callers); creating pid under noclobber does.
+  while ! { mkdir "$CHECKOUT_LOCK" 2>/dev/null && (set -C; echo $$ > "$CHECKOUT_LOCK/pid") 2>/dev/null; }; do
     holder="$(cat "$CHECKOUT_LOCK/pid" 2>/dev/null || true)"
     if { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; } \
        || { [ -z "$holder" ] && [ -n "$(find "$CHECKOUT_LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
@@ -219,7 +221,6 @@ acquire_checkout_lock() {
     sleep 2
     waited=$((waited + 2))
   done
-  echo $$ > "$CHECKOUT_LOCK/pid"
   trap 'rm -rf "$CHECKOUT_LOCK"' EXIT INT TERM
 }
 
