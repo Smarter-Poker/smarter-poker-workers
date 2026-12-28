@@ -65,6 +65,19 @@ function getCSTTime(): CSTTime {
   };
 }
 
+/**
+ * Compare current CST HH:MM against a venue's hard_stop_time, normalizing
+ * Postgres TIME / seeded HH:MM:SS strings (e.g. "02:00:00") to HH:MM.
+ */
+export function matchesHardStopTime(
+  cstTimeStr: string,
+  hardStopTime: string | null | undefined
+): boolean {
+  if (!hardStopTime) return false;
+  const normalized = hardStopTime.trim().slice(0, 5);
+  return normalized.length === 5 && cstTimeStr === normalized;
+}
+
 export async function hardStop(c: Context) {
   const supabase = getSupabase();
 
@@ -92,8 +105,7 @@ export async function hardStop(c: Context) {
 
     for (const venue of venues) {
       const stopTime = venue.hard_stop_time;
-      if (!stopTime) continue;
-      if (cst.timeStr !== stopTime) continue;
+      if (!matchesHardStopTime(cst.timeStr, stopTime)) continue;
 
       // Double-trigger prevention
       if (venue.last_hard_stop_date === cst.dateStr) {
