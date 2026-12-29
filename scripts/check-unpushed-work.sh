@@ -70,7 +70,14 @@ for d in "$HOME"/Documents/*/; do
     fi
 
     # uncommitted TRACKED changes - untracked scratch is not interesting
-    D=$(git -C "$t" status --porcelain 2>/dev/null | grep -vc '^??' || true)
+    # A read-only scan must never take index.lock from an active commit.
+    # Omit discarded untracked files before walking the shared SSD.
+    if ! changes=$(git --no-optional-locks -C "$t" status --porcelain --untracked-files=no); then
+      FINDINGS="$FINDINGS
+  Tracked status unavailable: $t"
+      continue
+    fi
+    D=$(printf '%s\n' "$changes" | grep -c . || true)
     if [ "${D:-0}" -gt 0 ]; then
       FINDINGS="$FINDINGS
   $D uncommitted tracked file(s):
