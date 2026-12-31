@@ -194,7 +194,17 @@ DIR="$TREES/$SAFE_AGENT"
 # AGENT_SPARSE_PATHS="dir1 dir2" opts a lane into a cone sparse checkout of
 # those directories plus .husky, scripts and docs/agent-policy (root files
 # always come along). Use it only for a lane whose push does not need the
-# whole tree; the default stays a full checkout.
+# whole tree.
+#
+# THE TWO EVIDENCE FOLDERS STAY OUT BY DEFAULT (2026-12-30). The tree had grown to
+# 93,000 files, and `git status` reads every one from the external drives (over 20
+# seconds on a busy Mac, 8 without these two). docs/evidence (33,000 files) and
+# server/release-evidence (8,000) are 45% of the files, and almost no lane opens them. Git keeps them in the index as "not
+# checked out": they are not deletions, a commit carries them unchanged, and every
+# other path is there. One line brings them back, printed when the tree is made:
+#   git sparse-checkout disable
+# AGENT_FULL_CHECKOUT=1 makes the full tree from the start.
+EVIDENCE_FOLDERS="docs/evidence server/release-evidence"
 # The lock lives in the shared git directory, resolved only when a tree is
 # actually being created (agent-checkout.lock).
 CHECKOUT_LOCK="${CHECKOUT_LOCK:-}"
@@ -230,7 +240,9 @@ release_checkout_lock() {
 }
 
 create_worktree() {
-  local rc=0
+  local rc=0 lean=""
+  # shellcheck disable=SC2086
+  [ "${AGENT_FULL_CHECKOUT:-}" = 1 ] || [ -z "$(git -C "$ROOT" ls-tree origin/main $EVIDENCE_FOLDERS)" ] || lean=1
   acquire_checkout_lock || return 1
   if [ -n "${AGENT_SPARSE_PATHS:-}" ]; then
     git -C "$ROOT" worktree add --no-checkout -b "$BRANCH" "$DIR" origin/main >/dev/null || rc=$?
@@ -240,7 +252,12 @@ create_worktree() {
         && git -C "$DIR" read-tree -mu HEAD || rc=$?
     fi
   else
-    git -C "$ROOT" worktree add -b "$BRANCH" "$DIR" origin/main >/dev/null || rc=$?
+    git -C "$ROOT" worktree add ${lean:+--no-checkout} -b "$BRANCH" "$DIR" origin/main >/dev/null || rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$lean" ]; then
+      # shellcheck disable=SC2086 # the folders are a word list by design
+      { echo '/*'; printf '!/%s/\n' $EVIDENCE_FOLDERS; } | git -C "$DIR" sparse-checkout set --no-cone --stdin \
+        && git -C "$DIR" read-tree -mu HEAD || rc=$?
+    fi
   fi
   release_checkout_lock
   return "$rc"
@@ -726,7 +743,21 @@ bash "$ROOT/scripts/check-node-modules.sh" --check 2>&1 | sed "s/^/# /" >&2 || t
 # work that never reached it. Ten commits sat in worktrees for nineteen hours on
 # 2026-08-23 and nothing noticed. An agent claiming a workspace is the most
 # frequent moment anybody looks at this machine, so the scan happens here.
-bash "$ROOT/scripts/check-unpushed-work.sh" --quiet 2>&1 | sed "s/^/# /" >&2 || true
+#
+# IT COUNTS, IT NO LONGER READS EVERY TREE (2026-12-30). This ran
+# check-unpushed-work.sh, which runs `git status` in every worktree of the machine:
+# 575 of them, six seconds and more each on the external drives. That evening nine
+# claims were in it at once, the oldest for 24 minutes, each slowing the drives for
+# everybody else, and it is most of what "a new worktree takes over ten minutes"
+# was. The count below is one read of the shared .git. The audit is still there to
+# be run on purpose.
+_TIPS=$(git -C "$ROOT" worktree list --porcelain | sed -n 's/^HEAD //p' | sort -u) || true
+_LOCAL_ONLY=$(comm -12 <(printf '%s\n' "$_TIPS") \
+  <(printf '%s\n--not\n--remotes\n' "$_TIPS" | git -C "$ROOT" rev-list --stdin 2>/dev/null | sort) | wc -l | tr -d ' ') || true
+if [ "${_LOCAL_ONLY:-0}" -gt 0 ]; then
+  echo "# $_LOCAL_ONLY worktree(s) here end in a commit no remote branch has (squash-merged ones included)." >&2
+  echo "#   which ones, and uncommitted files (slow): bash scripts/check-unpushed-work.sh" >&2
+fi
 
 # The freshness scan is the same argument one guard over, and until 2026-09-21
 # it was the one with no reader at all. `.husky/pre-push` was its ONLY caller
@@ -761,6 +792,11 @@ if [ -f "$DIR/docs/agent-policy/agent-policy.mjs" ]; then
 fi
 echo "# worktree: $DIR" >&2
 echo "# branch:   $BRANCH  (from origin/main)" >&2
+# shellcheck disable=SC2086
+for _folder in $EVIDENCE_FOLDERS; do
+  [ -d "$DIR/$_folder" ] || [ -z "$(git -C "$DIR" ls-tree HEAD "$_folder")" ] && continue
+  echo "# not checked out: $_folder   (git sparse-checkout add $_folder brings it back)" >&2
+done
 if [ "$MODE" = "--print-path" ]; then
   echo "$DIR"
 else
