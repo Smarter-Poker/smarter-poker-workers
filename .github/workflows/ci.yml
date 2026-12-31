@@ -47,6 +47,32 @@ jobs:
           node --test scripts/ci/supply-chain-and-sensitive-paths.test.mjs
           node --test scripts/ci/independent-security-review.test.mjs
 
+      # A FILE FIVE REPOSITORIES SHARE CHANGES IN ALL FIVE (2026-12-31). Club Arena's estate audit
+      # lists files that must be the same bytes here and in four other repositories, and it can
+      # only say a copy was left behind after the merge. This asks on the pull request, with the
+      # audit's own list and script from Club Arena's main. An open pull request with the same
+      # bytes is an answer, so five can merge in any order. A change outside these folders asks nothing.
+      - name: A file five repositories share changes in all of them
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # On a pull request GITHUB_REF is refs/pull/<number>/merge.
+          number=$(cut -d/ -f3 <<< "$GITHUB_REF")
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/files?per_page=100" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-files"
+          if ! grep -qE '^(AGENT-PLAYBOOK\.md$|\.agents/|\.github/scripts/|\.husky/|scripts/)' "$RUNNER_TEMP/changed-files"; then
+            echo "No file shared between repositories changes here."
+            exit 0
+          fi
+          for file in scripts/ci/shared-files-match.mjs .github/scripts/estate-integrity.sh; do
+            curl -fsSL --retry 3 --create-dirs -o "$RUNNER_TEMP/estate/$file" \
+              "https://raw.githubusercontent.com/Smarter-Software-PIQ/Smarter-Poker-Club-Arena/main/$file"
+          done
+          node "$RUNNER_TEMP/estate/scripts/ci/shared-files-match.mjs" \
+            --files "$RUNNER_TEMP/changed-files" --repo "${GITHUB_REPOSITORY#*/}"
       - name: sensitive-paths-reviewed
         if: github.event_name == 'pull_request'
         env:
